@@ -339,6 +339,7 @@ def axis_profile(
     index: tuple,
     mask: np.ndarray | None,
     chunk: int = 512,
+    rgb: bool = False,
 ) -> np.ndarray:
     """Mean inside ``mask`` for every position along ``axis`` (Plot Z-axis Profile).
 
@@ -346,12 +347,7 @@ def axis_profile(
     (spatial) axes are ignored. Only the mask's bounding box is read from disk.
     """
     ndim = data.ndim
-    is_rgb = (
-        mask is not None
-        and ndim >= 4
-        and data.shape[-1] in (3, 4)
-        and mask.shape == data.shape[-3:-1]
-    )
+    is_rgb = bool(rgb and ndim >= 4 and data.shape[-1] in (3, 4))
     eff_ndim = ndim - 1 if is_rgb else ndim
     axis = axis % eff_ndim
     if mask is None:

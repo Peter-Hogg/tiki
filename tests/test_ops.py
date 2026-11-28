@@ -965,5 +965,205 @@ def test_tiff_zero_copy_memmap_and_lazy_zarr(tmp_path, monkeypatch):
     np.testing.assert_array_equal(np.asarray(lazy_data), raw)
 
 
+def test_axis_profile_rgb_without_roi():
+    # (T=3, Y=4, X=4, C=3): row y has value y*2 + c/2 so row 0 != mean,
+    # specifically set values so row 0 is 0 and full-frame mean per frame is 3.5.
+    rgb = np.zeros((3, 4, 4, 3), dtype=np.float32)
+    rgb[:, 1:, :, :] = np.array([14.0 / 3.0], dtype=np.float32)
+    full_mask = np.ones((4, 4), dtype=bool)
+
+    prof_no_roi = ops.axis_profile(rgb, axis=0, index=(0, 0, 0), mask=None, rgb=True)
+    prof_full_roi = ops.axis_profile(rgb, axis=0, index=(0, 0, 0), mask=full_mask, rgb=True)
+    np.testing.assert_allclose(prof_no_roi, [3.5, 3.5, 3.5], rtol=1e-5)
+    np.testing.assert_allclose(prof_full_roi, [3.5, 3.5, 3.5], rtol=1e-5)
+
+    # Non-RGB 4D stack whose last dim happens to be 3 must stay 4D when rgb=False.
+    non_rgb = np.arange(3 * 4 * 4 * 3, dtype=np.float32).reshape(3, 4, 4, 3)
+    prof_4d = ops.axis_profile(non_rgb, axis=0, index=(0, 2, 0, 0), mask=None, rgb=False)
+    np.testing.assert_allclose(prof_4d, non_rgb[:, 2].mean(axis=(1, 2)), rtol=1e-5)
+
+
+def test_sam_sidecar_close_during_inference_does_not_block():
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    from tiki.sam import _SamCancelledError, _SamSidecar
+
+    worker_code = (
+        'import sys, time\n'
+        'line = sys.stdin.readline()\n'
+        'if line:\n'
+        '    time.sleep(10)\n'
+    )
+
+    def _spawn_slow():
+        return subprocess.Popen(
+            [sys.executable, '-u', '-c', worker_code],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+    # 1. close_async() returns immediately while request() is blocked on readline()
+    sidecar = _SamSidecar()
+    proc = _spawn_slow()
+    sidecar._proc = proc
+    exc_box: list[BaseException] = []
+
+    def _run_req():
+        try:
+            sidecar.request({'cmd': 'predict'})
+        except BaseException as exc:
+            exc_box.append(exc)
+
+    req_thread = threading.Thread(target=_run_req, daemon=True)
+    req_thread.start()
+    deadline = time.monotonic() + 2.0
+    while not sidecar._in_flight and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sidecar._in_flight
+
+    t0 = time.monotonic()
+    shutdown_thread = sidecar.close_async(timeout=1.0)
+    elapsed_async = time.monotonic() - t0
+    assert elapsed_async < 0.5, f'close_async() blocked for {elapsed_async:.2f}s'
+
+    req_thread.join(timeout=2.0)
+    assert not req_thread.is_alive()
+    assert len(exc_box) == 1 and isinstance(exc_box[0], _SamCancelledError)
+    if shutdown_thread is not None:
+        shutdown_thread.join(timeout=2.0)
+    assert proc.poll() is not None
+
+    # 2. Synchronous close() also never deadlocks on _io_lock during an in-flight request
+    sidecar2 = _SamSidecar()
+    proc2 = _spawn_slow()
+    sidecar2._proc = proc2
+    exc_box2: list[BaseException] = []
+
+    req_thread2 = threading.Thread(
+        target=lambda: exc_box2.append(
+            next(
+                (e for e in [_capture_exc(sidecar2.request, {'cmd': 'predict'})] if e is not None),
+                None,
+            )
+        ),
+        daemon=True,
+    )
+    req_thread2.start()
+    deadline = time.monotonic() + 2.0
+    while not sidecar2._in_flight and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sidecar2._in_flight
+
+    t0 = time.monotonic()
+    sidecar2.close(timeout=1.0)
+    elapsed_sync = time.monotonic() - t0
+    assert elapsed_sync < 1.5, f'close() blocked for {elapsed_sync:.2f}s'
+    req_thread2.join(timeout=2.0)
+    assert not req_thread2.is_alive()
+    assert isinstance(exc_box2[0], _SamCancelledError)
+    assert proc2.poll() is not None
+
+
+def _capture_exc(fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except BaseException as exc:
+        return exc
+    return None
+
+
+def test_ai_seg_uv_streams_lazily_with_warm_worker(monkeypatch):
+    import shutil
+    import subprocess
+    import sys
+
+    from tiki import ai_seg
+
+    fake_worker = (
+        'import json, sys, numpy as np\n'
+        'sys.stdout.write(json.dumps({"ok": True, "ready": True}) + "\\n")\n'
+        'sys.stdout.flush()\n'
+        'for raw in sys.stdin:\n'
+        '    req = json.loads(raw)\n'
+        '    if req.get("cmd") == "quit":\n'
+        '        break\n'
+        '    arr = np.load(req["in_path"])\n'
+        '    out = (arr > 0).astype(np.int32)\n'
+        '    np.save(req["out_path"], out)\n'
+        '    sys.stdout.write(json.dumps({"ok": True}) + "\\n")\n'
+        '    sys.stdout.flush()\n'
+    )
+
+    spawn_count = [0]
+    real_popen = subprocess.Popen
+
+    def _fake_popen(cmd, **kwargs):
+        spawn_count[0] += 1
+        return real_popen([sys.executable, '-u', '-c', fake_worker], **kwargs)
+
+    monkeypatch.setattr(ai_seg, 'detect_backend', lambda _b: ('uv', 'mocked'))
+    monkeypatch.setattr(shutil, 'which', lambda _name: '/usr/bin/uv')
+    monkeypatch.setattr(subprocess, 'Popen', _fake_popen)
+
+    raw = np.zeros((5, 8, 8), dtype=np.uint8)
+    raw[:, 2:5, 2:5] = 1
+    reads: list[int] = []
+    progress_seen: list[tuple[int, int]] = []
+
+    class _LazyStack:
+        shape = raw.shape
+        ndim = raw.ndim
+        dtype = raw.dtype
+
+        def __getitem__(self, idx):
+            plane_idx = int(idx[0]) if isinstance(idx, tuple) else int(idx)
+            # When reading plane k, at most k planes may have been read previously,
+            # and all previous planes have already completed inference (no eager batching).
+            assert len(reads) == plane_idx
+            if plane_idx > 0:
+                assert progress_seen and progress_seen[-1][0] >= plane_idx
+            reads.append(plane_idx)
+            return raw[idx]
+
+    def _progress(done, total):
+        progress_seen.append((done, total))
+        return True
+
+    blocks = [(i, slice(None), slice(None)) for i in range(5)]
+    out = ai_seg.run_segmentation('Cellpose', _LazyStack(), {'model': 'cyto3'}, blocks=blocks, progress=_progress)
+    assert out is not None
+    assert spawn_count[0] == 1  # single warm worker for the whole stack
+    assert reads == [0, 1, 2, 3, 4]
+    assert out.shape == (5, 8, 8)
+    assert [int(out[i].max()) for i in range(5)] == [1, 2, 3, 4, 5]
+
+    # Early cancellation stops streaming without materializing remaining planes
+    reads.clear()
+    progress_seen.clear()
+    spawn_count[0] = 0
+
+    def _cancel_after_2(done, total):
+        progress_seen.append((done, total))
+        return done < 2
+
+    cancelled = ai_seg.run_segmentation(
+        'Cellpose',
+        _LazyStack(),
+        {'model': 'cyto3'},
+        blocks=blocks,
+        progress=_cancel_after_2,
+    )
+    assert cancelled is None
+    assert spawn_count[0] == 1
+    assert len(reads) <= 2
+
+
+
 
 

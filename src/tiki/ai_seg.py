@@ -120,23 +120,24 @@ def _run_stardist_local(arr: np.ndarray, params: dict) -> np.ndarray:
 
 _UV_RUNNER_SCRIPT = textwrap.dedent(
     """\
-    import json, os, sys
+    import json, os, sys, traceback
     import numpy as np
 
-    backend, in_path, out_path, params_path = sys.argv[1:5]
+    # Keep stdout strictly reserved for JSON protocol lines.
+    _real_out = sys.stdout
+    sys.stdout = sys.stderr
+
+    def _send(obj):
+        _real_out.write(json.dumps(obj) + '\\n')
+        _real_out.flush()
+
+    backend, params_path = sys.argv[1:3]
     with open(params_path, 'r', encoding='utf-8') as f:
         params = json.load(f)
 
     use_gpu = bool(params.get('use_gpu', True))
     if not use_gpu:
         os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
-
-    is_batch = in_path.endswith('.npz')
-    if is_batch:
-        npz = np.load(in_path)
-        items = [npz[f'b_{i}'] for i in range(int(params.get('n_blocks', len(npz.files))))]
-    else:
-        items = [np.load(in_path)]
 
     if backend == 'Cellpose':
         from cellpose import models
@@ -182,41 +183,59 @@ _UV_RUNNER_SCRIPT = textwrap.dedent(
     else:
         raise ValueError(f'Unknown backend: {backend}')
 
-    if is_batch:
-        outs = {}
-        total = len(items)
-        for idx, item in enumerate(items):
-            print(f'TIKI_PROGRESS {idx + 1}/{total}', file=sys.stderr, flush=True)
-            outs[f'b_{idx}'] = _eval_one(item)
-        np.savez(out_path, **outs)
-    else:
-        np.save(out_path, _eval_one(items[0]))
+    _send({'ok': True, 'ready': True})
+
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            req = json.loads(raw)
+            cmd = req.get('cmd')
+            if cmd == 'quit':
+                break
+            if cmd != 'eval':
+                raise ValueError(f'Unknown command: {cmd}')
+            arr = np.load(req['in_path'])
+            np.save(req['out_path'], _eval_one(arr))
+            _send({'ok': True})
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            _send({'ok': False, 'error': str(exc)})
     """
 )
 
 
-def _run_uv_batch(backend: str, arrays: list[np.ndarray], params: dict, progress=None) -> list[np.ndarray] | None:
-    """Execute segmentation on one or more arrays inside a single warm ``uv run`` subprocess."""
+def _run_uv_stream(
+    backend: str,
+    arrays,
+    total: int,
+    params: dict,
+    progress=None,
+):
+    """Stream arrays one at a time through a single warm ``uv run`` worker.
+
+    Yields each ``int32`` label array as soon as it finishes, or yields ``None``
+    and stops if cancelled via ``progress``.
+    """
+    import queue
     import threading
+
+    if total <= 0:
+        return
 
     uv_bin = shutil.which('uv')
     if not uv_bin:
         raise RuntimeError(f'uv is not on PATH and {BACKENDS[backend]["package"]} is not installed.')
 
     spec = BACKENDS[backend]
-    is_batch = len(arrays) > 1
     with tempfile.TemporaryDirectory(prefix='tiki_ai_') as td:
         tmp = Path(td)
-        in_path = tmp / ('inputs.npz' if is_batch else 'input.npy')
-        out_path = tmp / ('outputs.npz' if is_batch else 'output.npy')
+        in_path = tmp / 'input.npy'
+        out_path = tmp / 'output.npy'
         params_path = tmp / 'params.json'
         script_path = tmp / 'runner.py'
-        if is_batch:
-            np.savez(in_path, **{f'b_{i}': np.asarray(a) for i, a in enumerate(arrays)})
-        else:
-            np.save(in_path, np.asarray(arrays[0]))
-        run_params = dict(params, n_blocks=len(arrays))
-        params_path.write_text(json.dumps(run_params), encoding='utf-8')
+        params_path.write_text(json.dumps(dict(params)), encoding='utf-8')
         script_path.write_text(_UV_RUNNER_SCRIPT, encoding='utf-8')
 
         cmd = [uv_bin, 'run', '--no-project']
@@ -226,8 +245,6 @@ def _run_uv_batch(backend: str, arrays: list[np.ndarray], params: dict, progress
             'python',
             str(script_path),
             backend,
-            str(in_path),
-            str(out_path),
             str(params_path),
         ])
         env = os.environ.copy()
@@ -238,68 +255,144 @@ def _run_uv_batch(backend: str, arrays: list[np.ndarray], params: dict, progress
 
         proc = subprocess.Popen(
             cmd,
-            stdout=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
             env=env,
         )
         stderr_lines: list[str] = []
-        done_count = [0]
+        resp_q: queue.Queue[str | None] = queue.Queue()
 
         def _drain_stderr() -> None:
             assert proc.stderr is not None
-            for raw_line in proc.stderr:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                if line.startswith('TIKI_PROGRESS '):
-                    try:
-                        cur_s, tot_s = line.split()[1].split('/')
-                        done_count[0] = int(cur_s)
-                        if set_label is not None:
-                            set_label(f'{backend}: slice {cur_s}/{tot_s}')
-                    except Exception:
-                        pass
-                    continue
-                stderr_lines.append(line)
-                if len(stderr_lines) > 200:
-                    del stderr_lines[:100]
-                if set_label is not None:
-                    short = line if len(line) <= 72 else line[:69] + '…'
-                    set_label(f'{backend}: {short}')
+            try:
+                for raw_line in proc.stderr:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    stderr_lines.append(line)
+                    if len(stderr_lines) > 200:
+                        del stderr_lines[:100]
+                    if set_label is not None:
+                        short = line if len(line) <= 72 else line[:69] + '…'
+                        set_label(f'{backend}: {short}')
+            except (OSError, ValueError):
+                pass
+
+        def _read_stdout() -> None:
+            assert proc.stdout is not None
+            try:
+                for raw_line in proc.stdout:
+                    resp_q.put(raw_line)
+            except (OSError, ValueError):
+                pass
+            finally:
+                resp_q.put(None)
 
         drainer = threading.Thread(target=_drain_stderr, daemon=True)
+        reader = threading.Thread(target=_read_stdout, daemon=True)
         drainer.start()
+        reader.start()
 
-        total_n = len(arrays) if is_batch else 0
-        while proc.poll() is None:
-            if progress is not None and progress(done_count[0], total_n) is False:
-                proc.terminate()
+        def _terminate() -> None:
+            if proc.poll() is None:
                 try:
+                    proc.terminate()
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                drainer.join(timeout=1)
-                return None
-            time.sleep(0.1)
+                    try:
+                        proc.wait(timeout=1)
+                    except Exception:
+                        pass
+                except OSError:
+                    pass
 
-        drainer.join(timeout=2)
-        if proc.returncode != 0:
-            tail = '\n'.join(stderr_lines[-12:])
-            raise RuntimeError(f'{backend} (uv) failed (exit {proc.returncode}):\n{tail}')
-        if not out_path.exists():
-            raise RuntimeError(f'{backend} finished without writing output labels.')
-        if is_batch:
-            with np.load(out_path) as npz_out:
-                return [np.asarray(npz_out[f'b_{i}'], dtype=np.int32) for i in range(len(arrays))]
-        return [np.asarray(np.load(out_path), dtype=np.int32)]
+        def _wait_reply(done_count: int) -> dict | None:
+            line: str | None = None
+            while True:
+                try:
+                    line = resp_q.get(timeout=0.1)
+                    break
+                except queue.Empty:
+                    if progress is not None and progress(done_count, total) is False:
+                        _terminate()
+                        return None
+                    if proc.poll() is not None:
+                        try:
+                            line = resp_q.get(timeout=0.1)
+                        except queue.Empty:
+                            line = None
+                        break
+            if not line:
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+                drainer.join(timeout=1)
+                tail = '\n'.join(stderr_lines[-12:])
+                raise RuntimeError(f'{backend} (uv) failed (exit {proc.returncode}):\n{tail}')
+            resp = json.loads(line)
+            if not resp.get('ok'):
+                raise RuntimeError(resp.get('error') or f'{backend} (uv) failed')
+            return resp
+
+        try:
+            ready = _wait_reply(0)
+            if ready is None:
+                yield None
+                return
+
+            assert proc.stdin is not None
+            for idx, arr in enumerate(arrays, 1):
+                if progress is not None and progress(idx - 1, total) is False:
+                    _terminate()
+                    yield None
+                    return
+                if set_label is not None and total > 1:
+                    set_label(f'{backend}: slice {idx}/{total}')
+                np.save(in_path, np.asarray(arr))
+                try:
+                    proc.stdin.write(json.dumps({
+                        'cmd': 'eval',
+                        'in_path': str(in_path),
+                        'out_path': str(out_path),
+                    }) + '\n')
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                reply = _wait_reply(idx - 1)
+                if reply is None:
+                    yield None
+                    return
+                if not out_path.exists():
+                    raise RuntimeError(f'{backend} finished without writing output labels.')
+                res = np.asarray(np.load(out_path), dtype=np.int32)
+                if progress is not None and progress(idx, total) is False:
+                    _terminate()
+                    yield None
+                    return
+                yield res
+        finally:
+            if proc.poll() is None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.write(json.dumps({'cmd': 'quit'}) + '\n')
+                        proc.stdin.flush()
+                    proc.wait(timeout=2)
+                except Exception:
+                    _terminate()
+            drainer.join(timeout=1)
+            reader.join(timeout=1)
 
 
 def _run_via_uv(backend: str, arr: np.ndarray, params: dict, progress=None) -> np.ndarray | None:
     """Execute segmentation in an isolated ``uv run --with <pkg>`` subprocess."""
-    res = _run_uv_batch(backend, [arr], params, progress=progress)
-    return None if res is None else res[0]
+    for res in _run_uv_stream(backend, (arr,), 1, params, progress=progress):
+        return res
+    return None
 
 
 def run_segmentation(
@@ -322,19 +415,28 @@ def run_segmentation(
 
     if blocks is None:
         res = _run_one(np.asarray(data))
-        if progress is not None:
+        if res is not None and progress is not None:
             progress(1, 1)
         return res
 
-    out_shape = data.shape[:-1] if (data.ndim == len(blocks[0]) + 1 and data.shape[-1] in (3, 4)) else data.shape
+    out_shape = (
+        data.shape[:-1]
+        if (blocks and data.ndim == len(blocks[0]) + 1 and data.shape[-1] in (3, 4))
+        else data.shape
+    )
     out = np.zeros(out_shape, dtype=np.int32)
-    if mode == 'uv' and len(blocks) > 1:
-        slices = [np.asarray(data[blk]) for blk in blocks]
-        results = _run_uv_batch(backend, slices, params, progress=progress)
-        if results is None:
-            return None
+    if mode == 'uv':
         next_id = 0
-        for blk, res in zip(blocks, results):
+        stream = _run_uv_stream(
+            backend,
+            (np.asarray(data[blk]) for blk in blocks),
+            len(blocks),
+            params,
+            progress=progress,
+        )
+        for blk, res in zip(blocks, stream):
+            if res is None:
+                return None
             if res.max():
                 res[res > 0] += next_id
                 next_id = int(res.max())

@@ -315,7 +315,7 @@ class ProfileWindow(QWidget):
         shape2d = roi_mod.spatial_shape(self.image)
         current = roi_mod.current_shape(self.roi)
         mask = None if current is None else roi_mod.shape_mask(*current, shape2d)
-        self.profile = ops.axis_profile(self.image.data, self.axis, index, mask)
+        self.profile = ops.axis_profile(self.image.data, self.axis, index, mask, rgb=bool(self.image.rgb))
         ax_info = axes_mod.get(self.image).axes[self.axis]
         self.step = float(ax_info.step) if (ax_info.step and ax_info.step > 0) else 1.0
         self.unit = ax_info.unit if (ax_info.step and ax_info.unit) else None

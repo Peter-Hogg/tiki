@@ -214,6 +214,10 @@ def detect_sam_mode() -> tuple[str, str]:
     return 'missing', 'Install uv (recommended) or run: pip install ultralytics'
 
 
+class _SamCancelledError(RuntimeError):
+    """Raised when an in-flight SAM request is cancelled by closing/stopping the sidecar."""
+
+
 class _SamSidecar:
     """Persistent subprocess running SAM / SAM 2 with JSON-line IPC."""
 
@@ -221,16 +225,19 @@ class _SamSidecar:
         self._on_status = on_status
         self._proc: subprocess.Popen | None = None
         self._tmpdir: tempfile.TemporaryDirectory | None = None
-        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._io_lock = threading.Lock()
+        self._in_flight = False
         self._stderr_tail: list[str] = []
 
     @property
     def alive(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        with self._state_lock:
+            return self._proc is not None and self._proc.poll() is None
 
-    def _start(self) -> None:
-        if self.alive:
-            return
+    def _start_locked(self) -> subprocess.Popen:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
         mode, msg = detect_sam_mode()
         if mode == 'missing':
             raise RuntimeError(msg)
@@ -251,7 +258,7 @@ class _SamSidecar:
             proc_cwd = self._tmpdir.name
         if self._on_status:
             self._on_status('Starting SAM worker (first run downloads model/PyTorch)…')
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -260,32 +267,52 @@ class _SamSidecar:
             bufsize=1,
             cwd=proc_cwd,
         )
-        threading.Thread(target=self._drain_stderr, daemon=True).start()
+        self._proc = proc
+        self._stderr_tail.clear()
+        threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True).start()
+        return proc
 
-    def _drain_stderr(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stderr is None:
+    def _drain_stderr(self, proc: subprocess.Popen) -> None:
+        if proc.stderr is None:
             return
-        for raw in proc.stderr:
-            line = raw.strip()
-            if not line:
-                continue
-            self._stderr_tail.append(line)
-            if len(self._stderr_tail) > 100:
-                del self._stderr_tail[:50]
-            if self._on_status:
-                short = line if len(line) <= 68 else line[:65] + '…'
-                self._on_status(short)
+        try:
+            for raw in proc.stderr:
+                line = raw.strip()
+                if not line:
+                    continue
+                with self._state_lock:
+                    if self._proc is not proc:
+                        return
+                    self._stderr_tail.append(line)
+                    if len(self._stderr_tail) > 100:
+                        del self._stderr_tail[:50]
+                if self._on_status:
+                    short = line if len(line) <= 68 else line[:65] + '…'
+                    self._on_status(short)
+        except (OSError, ValueError):
+            pass
 
     def request(self, payload: dict) -> dict:
-        with self._lock:
-            self._start()
-            assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-            self._proc.stdin.write(json.dumps(payload) + '\n')
-            self._proc.stdin.flush()
-            resp_line = self._proc.stdout.readline()
+        with self._io_lock:
+            with self._state_lock:
+                proc = self._start_locked()
+                self._in_flight = True
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(json.dumps(payload) + '\n')
+                proc.stdin.flush()
+                resp_line = proc.stdout.readline()
+            except (OSError, ValueError):
+                resp_line = ''
+            finally:
+                with self._state_lock:
+                    self._in_flight = False
+                    still_current = self._proc is proc
             if not resp_line:
-                tail = '\n'.join(self._stderr_tail[-10:])
+                if not still_current:
+                    raise _SamCancelledError('SAM request cancelled')
+                with self._state_lock:
+                    tail = '\n'.join(self._stderr_tail[-10:])
                 self.close()
                 raise RuntimeError(f'SAM worker exited unexpectedly:\n{tail}')
             resp = json.loads(resp_line)
@@ -295,38 +322,107 @@ class _SamSidecar:
 
     @property
     def workdir(self) -> Path:
-        if self._tmpdir is None:
-            self._start()
-        assert self._tmpdir is not None
-        return Path(self._tmpdir.name)
+        with self._state_lock:
+            if self._tmpdir is None:
+                self._start_locked()
+            assert self._tmpdir is not None
+            return Path(self._tmpdir.name)
 
-    def close(self) -> None:
-        with self._lock:
+    def _detach_state(self) -> tuple[subprocess.Popen | None, tempfile.TemporaryDirectory | None, bool]:
+        with self._state_lock:
             proc = self._proc
+            tmpdir = self._tmpdir
+            in_flight = self._in_flight
             self._proc = None
-            if proc is not None and proc.poll() is None:
+            self._tmpdir = None
+            return proc, tmpdir, in_flight
+
+    @staticmethod
+    def _shutdown_proc(
+        proc: subprocess.Popen | None,
+        tmpdir: tempfile.TemporaryDirectory | None,
+        *,
+        in_flight: bool,
+        timeout: float = 2.0,
+    ) -> None:
+        if proc is not None and proc.poll() is None:
+            if in_flight:
+                # Worker is blocked in inference and cannot process 'quit';
+                # terminate immediately so any blocked stdout.readline() unblocks.
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=timeout)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=min(timeout, 1.0))
+                    except Exception:
+                        pass
+            else:
                 try:
                     if proc.stdin:
                         proc.stdin.write(json.dumps({'cmd': 'quit'}) + '\n')
                         proc.stdin.flush()
-                    proc.wait(timeout=2)
+                    proc.wait(timeout=timeout)
                 except Exception:
-                    proc.terminate()
                     try:
-                        proc.wait(timeout=2)
+                        proc.terminate()
+                        proc.wait(timeout=timeout)
                     except Exception:
-                        proc.kill()
-            if self._tmpdir is not None:
-                try:
-                    self._tmpdir.cleanup()
-                except Exception:
-                    pass
-                self._tmpdir = None
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=min(timeout, 1.0))
+                        except Exception:
+                            pass
+        if proc is not None:
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+        if tmpdir is not None:
+            try:
+                tmpdir.cleanup()
+            except Exception:
+                pass
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Stop the worker without waiting on an in-flight request lock."""
+        proc, tmpdir, in_flight = self._detach_state()
+        self._shutdown_proc(proc, tmpdir, in_flight=in_flight, timeout=timeout)
+
+    def close_async(self, timeout: float = 2.0) -> threading.Thread | None:
+        """Detach and shut down the worker asynchronously with a bounded timeout."""
+        proc, tmpdir, in_flight = self._detach_state()
+        if proc is None and tmpdir is None:
+            return None
+        if proc is not None and in_flight and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        t = threading.Thread(
+            target=self._shutdown_proc,
+            args=(proc, tmpdir),
+            kwargs={'in_flight': in_flight, 'timeout': timeout},
+            daemon=True,
+        )
+        t.start()
+        return t
+
+    def cancel(self, timeout: float = 2.0) -> threading.Thread | None:
+        """Cancel any in-flight request and tear down the worker asynchronously."""
+        return self.close_async(timeout=timeout)
 
 
 class _SamCallThread(QThread):
     finished_ok = Signal(object)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, fn, parent=None):
         super().__init__(parent)
@@ -335,6 +431,8 @@ class _SamCallThread(QThread):
     def run(self) -> None:
         try:
             self.finished_ok.emit(self._fn())
+        except _SamCancelledError:
+            self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -704,19 +802,31 @@ class SamWindow(QWidget):
         if self._busy:
             return
         self._set_busy(True)
+        gen = self._req_gen
         t = _SamCallThread(fn, parent=self)
         self._worker_thread = t
 
+        def _finish():
+            if self._worker_thread is t:
+                self._worker_thread = None
+                self._set_busy(False)
+
         def _ok(res):
-            self._set_busy(False)
+            _finish()
             on_ok(res)
 
+        def _cancelled():
+            _finish()
+
         def _err(msg):
-            self._set_busy(False)
+            _finish()
+            if gen != self._req_gen:
+                return
             self._set_status(f'Error: {msg}')
             self.tiki.report('Interactive SAM', msg)
 
         t.finished_ok.connect(_ok)
+        t.cancelled.connect(_cancelled)
         t.failed.connect(_err)
         t.finished.connect(t.deleteLater)
         t.start()
@@ -960,6 +1070,10 @@ class SamWindow(QWidget):
         self._run_async(_work, _done)
 
     def closeEvent(self, event) -> None:
+        self._req_gen += 1
+        self._cached_plane_key = None
+        self._worker_thread = None
+        self._set_busy(False)
         self._detach()
-        self._sidecar.close()
+        self._sidecar.close_async(timeout=2.0)
         super().closeEvent(event)
