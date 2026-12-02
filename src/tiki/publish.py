@@ -1288,3 +1288,126 @@ def orthogonal_views(tiki) -> OrthogonalViewsWindow:
     win.show()
     tiki.status(f'Orthogonal Views: click or drag crosshairs on XY, XZ, or YZ')
     return win
+
+
+# ------------------------------------------------------------ 3D Surface Plot
+
+
+def create_surface_plot(
+    tiki,
+    *,
+    z_scale: float = 1.0,
+    downsample: int = 1,
+    smooth_sigma: float = 0.0,
+    colormap: str = 'viridis',
+    shading: str = 'smooth',
+    use_roi: bool = False,
+):
+    """Render the active 2D plane (or current ROI crop) as a 3D napari Surface heightmap."""
+    viewer, image = tiki.require_image()
+    plane = roi_mod.current_plane(viewer, image)
+    scale_yx = (float(image.scale[-2]), float(image.scale[-1]))
+    if use_roi:
+        current = tiki.current_roi(viewer)
+        if current is not None:
+            y0, y1, x0, x1 = roi_mod.shape_box(current[0], plane.shape)
+            if y1 - y0 >= 2 and x1 - x0 >= 2:
+                plane = plane[y0:y1, x0:x1]
+
+    vertices, faces, values = ops.surface_plot_mesh(
+        plane,
+        z_scale=z_scale,
+        downsample=downsample,
+        smooth_sigma=smooth_sigma,
+        scale_yx=scale_yx,
+    )
+    title = f'Surface Plot — {image.name}'
+    surf_viewer = tiki.windows.new_window(None, name=title)
+    surf_viewer.dims.ndisplay = 3
+    surf_viewer.add_surface(
+        (vertices, faces, values),
+        name=image.name,
+        colormap=colormap,
+        shading=shading,
+    )
+    surf_viewer.reset_view()
+    try:
+        scene = getattr(surf_viewer, 'scene', None)
+        cam = scene.camera if scene is not None and hasattr(scene, 'camera') else surf_viewer.camera
+        cam.angles = (0.0, 35.0, 55.0)
+    except Exception:
+        pass
+    tiki.status(
+        f'Surface Plot: {len(vertices):,} vertices, {len(faces):,} faces '
+        f'(drag to rotate, scroll to zoom)'
+    )
+    return surf_viewer
+
+
+def surface_plot_dialog(tiki):
+    """``Analyze ▸ Surface Plot…``: interactive 3D heightmap of the active 2D slice."""
+    viewer, image = tiki.require_image()
+    plane = roi_mod.current_plane(viewer, image)
+    max_dim = max(plane.shape)
+    default_ds = max(1, int(np.ceil(max_dim / 256)))
+
+    dlg = QDialog(tiki)
+    style.apply(dlg)
+    dlg.setWindowTitle('3D Surface Plot')
+    form = QFormLayout(dlg)
+
+    z_spin = QDoubleSpinBox()
+    z_spin.setRange(0.05, 10.0)
+    z_spin.setSingleStep(0.1)
+    z_spin.setDecimals(2)
+    z_spin.setValue(1.0)
+
+    ds_spin = QSpinBox()
+    ds_spin.setRange(1, max(1, min(plane.shape) // 4))
+    ds_spin.setValue(default_ds)
+    ds_spin.setSuffix('×')
+
+    sigma_spin = QDoubleSpinBox()
+    sigma_spin.setRange(0.0, 20.0)
+    sigma_spin.setSingleStep(0.5)
+    sigma_spin.setDecimals(1)
+    sigma_spin.setValue(0.0)
+    sigma_spin.setSuffix(' px')
+
+    cmap_box = QComboBox()
+    cmaps = ['viridis', 'magma', 'inferno', 'plasma', 'turbo', 'gray', 'hot', 'cyan']
+    cmap_box.addItems(cmaps)
+    cur_cmap = getattr(getattr(image, 'colormap', None), 'name', '')
+    if cur_cmap in cmaps:
+        cmap_box.setCurrentText(cur_cmap)
+
+    shading_box = QComboBox()
+    shading_box.addItems(['smooth', 'flat', 'none'])
+
+    has_roi = tiki.current_roi(viewer) is not None
+    roi_cb = QCheckBox('Plot only current ROI bounding box', checked=has_roi)
+    roi_cb.setEnabled(has_roi)
+
+    form.addRow('Z-height scale:', z_spin)
+    form.addRow('Downsample:', ds_spin)
+    form.addRow('Gaussian smooth (σ):', sigma_spin)
+    form.addRow('Colormap:', cmap_box)
+    form.addRow('Shading:', shading_box)
+    form.addRow(roi_cb)
+
+    buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    buttons.accepted.connect(dlg.accept)
+    buttons.rejected.connect(dlg.reject)
+    form.addRow(buttons)
+
+    if dlg.exec_() != QDialog.Accepted:
+        return None
+    return create_surface_plot(
+        tiki,
+        z_scale=float(z_spin.value()),
+        downsample=int(ds_spin.value()),
+        smooth_sigma=float(sigma_spin.value()),
+        colormap=cmap_box.currentText(),
+        shading=shading_box.currentText(),
+        use_roi=bool(roi_cb.isChecked()),
+    )

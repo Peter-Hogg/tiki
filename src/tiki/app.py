@@ -52,6 +52,7 @@ TOOLS = [
     ('freehand', 'Freehand', 'add_polygon_lasso', 'shapes'),
     ('line', 'Straight line', 'add_line', 'shapes'),
     ('polyline', 'Segmented line (double-click to finish)', 'add_path', 'shapes'),
+    ('angle', 'Angle (click 3 points: arm 1, vertex, arm 2)', 'pan_zoom', 'angle'),
     ('wand', 'Magic Wand (click to flood-select; Edit ▸ Selection ▸ Wand Tolerance…)', 'pan_zoom', 'wand'),
     ('point', 'Point', 'add', 'points'),
     ('select', 'Move / edit ROI', 'select', 'shapes'),
@@ -99,6 +100,8 @@ class Tiki(QMainWindow):
         self.roi_manager = None
         self.console_window = None
         self.recorder_window = None
+        self.sync_window = None
+        self._angle_points: list[tuple[float, float]] = []
         self.traces: list = []  # open TracesWindows (exported by Send to Notebook)
         self._last_roi: tuple[np.ndarray, str] | None = None
         self._undo_stack: list[dict] = []
@@ -298,6 +301,7 @@ class Tiki(QMainWindow):
         self._add(m, 'ΔF/F…', lambda: self._process('dff_dialog'))
         self._add(m, 'Bleach Correction…', lambda: self._process('bleach_dialog'))
         self._add(m, 'Motion Correction…', lambda: self._process('motion_correct_dialog'))
+        self._add(m, 'Registration…', lambda: self._registration('registration_dialog'))
         self._add(m, 'Image Calculator…', lambda: self._process('calculator_dialog'))
         labels_menu = m.addMenu('Labels')
         self._add(labels_menu, 'AI Segmentation…', lambda: self._ai_seg('ai_segmentation_dialog'))
@@ -326,6 +330,7 @@ class Tiki(QMainWindow):
         self._add(m, 'Show Results', self.show_results)
         m.addSeparator()
         self._add(m, 'Plot Profile', self.plot_line_profile, 'Ctrl+K')
+        self._add(m, 'Surface Plot…', lambda: self._publish('surface_plot_dialog'))
         traces = m.addMenu('Traces')
         self._add(traces, 'From ROI Manager', self.traces_from_manager)
         self._add(traces, 'From Labels', self.traces_from_labels)
@@ -354,6 +359,16 @@ class Tiki(QMainWindow):
 
         self.window_menu = mb.addMenu('&Window')
         self.window_menu.aboutToShow.connect(self._fill_window_menu)
+        for w_label, w_slot in (
+            ('Tile', self.tile_windows),
+            ('Cascade', self.cascade_windows),
+            ('Synchronize Windows…', self.show_sync_windows),
+        ):
+            act = QAction(w_label, self)
+            act.triggered.connect(lambda _=False, lbl=w_label, sl=w_slot: self._run(lbl, sl))
+            key = f'Window>{w_label}'
+            self._actions[key] = act
+            self._action_slots[key] = (w_label, w_slot)
 
         m = mb.addMenu('&Help')
         self._add(m, 'Find Commands…', self.find_commands, 'Ctrl+L')
@@ -363,6 +378,10 @@ class Tiki(QMainWindow):
     def _fill_window_menu(self) -> None:
         menu = self.window_menu
         menu.clear()
+        menu.addAction(self._actions['Window>Tile'])
+        menu.addAction(self._actions['Window>Cascade'])
+        menu.addAction(self._actions['Window>Synchronize Windows…'])
+        menu.addSeparator()
         toggle = menu.addAction('Show Layer List')
         toggle.triggered.connect(self.toggle_layer_list)
         controls = menu.addAction('Show Layer Controls')
@@ -501,6 +520,8 @@ class Tiki(QMainWindow):
     # ----------------------------------------------------------------- tools
 
     def set_tool(self, name: str) -> None:
+        if name != 'angle':
+            self._angle_points.clear()
         self.tool = name
         for action in self.tool_group.actions():
             action.setChecked(action.data() == name)
@@ -526,6 +547,14 @@ class Tiki(QMainWindow):
             return
         if kind == 'shapes':
             layer = self._roi(viewer)
+        elif kind == 'angle':
+            for name in (roi_mod.ROI_NAME, roi_mod.POINTS_NAME):
+                if name in viewer.layers:
+                    viewer.layers[name].mode = 'pan_zoom'
+            if self._on_angle_click not in viewer.mouse_drag_callbacks:
+                viewer.mouse_drag_callbacks.append(self._on_angle_click)
+            viewer.layers.selection.active = roi_mod.target_image(viewer)
+            return
         elif kind == 'wand':
             for name in (roi_mod.ROI_NAME, roi_mod.POINTS_NAME):
                 if name in viewer.layers:
@@ -546,6 +575,62 @@ class Tiki(QMainWindow):
             return
         viewer.layers.selection.active = layer
         layer.mode = mode
+
+    def _on_angle_click(self, viewer, event):
+        if self.tool != 'angle' or viewer.dims.ndisplay == 3:
+            return
+        if getattr(event, 'button', 1) != 1:
+            return
+        image = roi_mod.target_image(viewer)
+        if image is None:
+            return
+        start_pos = tuple(event.pos) if hasattr(event, 'pos') else None
+        coords = image.world_to_data(event.position[-image.ndim :])
+        y, x = float(coords[-2]), float(coords[-1])
+        moved = False
+        yield
+        while getattr(event, 'type', '') == 'mouse_move':
+            if start_pos is not None and hasattr(event, 'pos'):
+                dx = event.pos[0] - start_pos[0]
+                dy = event.pos[1] - start_pos[1]
+                if dx * dx + dy * dy > 16:
+                    moved = True
+            yield
+        if moved:
+            return
+        self._run('Angle', lambda: self.angle_click(viewer, y, x))
+
+    def angle_click(self, viewer, y: float, x: float) -> float | None:
+        """Record one click of the 3-point Angle tool (arm 1, vertex, arm 2).
+
+        Returns the measured angle in degrees on the 3rd click, else ``None``.
+        """
+        image = roi_mod.target_image(viewer)
+        if image is None:
+            raise TikiError('no image open')
+        self._angle_points.append((float(y), float(x)))
+        layer = self._roi(viewer)
+        if len(self._angle_points) == 1:
+            prev = roi_mod.current_shape(layer)
+            if prev is not None:
+                self._last_roi = (prev[0].copy(), prev[1])
+            layer.data = []
+            self.status(f'Angle: arm 1 at ({x:.1f}, {y:.1f}) — click vertex (2/3)')
+            return None
+        if len(self._angle_points) == 2:
+            pts = np.asarray(self._angle_points, dtype=float)
+            layer.data = []
+            layer.add_paths([pts])
+            self.status(f'Angle: vertex at ({x:.1f}, {y:.1f}) — click arm 2 (3/3)')
+            return None
+        pts = np.asarray(self._angle_points[:3], dtype=float)
+        self._angle_points.clear()
+        layer.data = []
+        layer.add_paths([pts])
+        scale_yx = (float(image.scale[-2]), float(image.scale[-1]))
+        deg = ops.measure_angle(pts, scale=scale_yx)
+        self.status(f'Angle: {deg:.2f}° (Ctrl+M to add to Results)')
+        return deg
 
     def _on_wand_click(self, viewer, event):
         if self.tool != 'wand' or viewer.dims.ndisplay == 3:
@@ -1665,6 +1750,8 @@ class Tiki(QMainWindow):
         if current is not None and current[1] in ('line', 'path'):
             verts = np.asarray(current[0])[:, -2:] * np.asarray(scale_yx)
             row['Length'] = float(np.linalg.norm(np.diff(verts, axis=0), axis=1).sum())
+            if current[1] == 'path' and len(current[0]) == 3:
+                row['Angle'] = ops.measure_angle(current[0], scale=scale_yx)
         self.results.add_row(row)
         self.record("tiki.run('Measure')")
         self.show_results()
@@ -2208,6 +2295,40 @@ class Tiki(QMainWindow):
 
         return getattr(ai_seg, name)(self, **kwargs)
 
+    def _registration(self, name: str, **kwargs):
+        from . import registration
+
+        return getattr(registration, name)(self, **kwargs)
+
+    def tile_windows(self) -> int:
+        from . import sync_windows
+
+        n = sync_windows.tile_windows(self.windows.viewers, toolbar_window=self)
+        if n == 0:
+            raise TikiError('no image windows open to tile')
+        self.status(f'Tiled {n} window(s)')
+        return n
+
+    def cascade_windows(self) -> int:
+        from . import sync_windows
+
+        n = sync_windows.cascade_windows(self.windows.viewers, toolbar_window=self)
+        if n == 0:
+            raise TikiError('no image windows open to cascade')
+        self.status(f'Cascaded {n} window(s)')
+        return n
+
+    def show_sync_windows(self):
+        from .sync_windows import SynchronizeWindowsDialog
+
+        if self.sync_window is None:
+            self.sync_window = SynchronizeWindowsDialog(self)
+        self.sync_window.refresh_windows()
+        self.sync_window.show()
+        self.sync_window.raise_()
+        self.sync_window.activateWindow()
+        return self.sync_window
+
     def show_sam_window(self):
         from .sam import SamWindow
 
@@ -2449,7 +2570,7 @@ class Tiki(QMainWindow):
         self.windows.close_all()
         self.results.close()
         for w in (self.contrast_window, self.threshold_window, self.roi_manager, self.console_window,
-                  self.recorder_window, getattr(self, 'channels_window', None),
+                  self.recorder_window, self.sync_window, getattr(self, 'channels_window', None),
                   getattr(self, 'sam_window', None),
                   getattr(self, 'log_window', None), getattr(self.results, '_summary_win', None)):
             if w is not None:

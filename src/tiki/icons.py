@@ -51,6 +51,12 @@ def polyline(p):
     p.drawPolyline(_poly([(3, 18), (9, 7), (15, 16), (21, 5)]))
 
 
+def angle(p):
+    # Two rays meeting at vertex (5, 18) with an angle arc
+    p.drawPolyline(_poly([(19, 5), (5, 18), (21, 18)]))
+    p.drawArc(QRectF(-1, 12, 12, 12), 0, 48 * 16)
+
+
 def wand(p):
     p.drawLine(QPointF(4, 20), QPointF(15, 9))
     # star tip at (17, 7)
@@ -108,6 +114,7 @@ ICONS = {
     'freehand': freehand,
     'line': line,
     'polyline': polyline,
+    'angle': angle,
     'wand': wand,
     'point': point,
     'select': select,

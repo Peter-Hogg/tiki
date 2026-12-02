@@ -3312,3 +3312,93 @@ def colocalization_stats(
         'Slope': slope,
         'Intercept': intercept,
     }
+
+
+# ------------------------------------------------------ Angle & Surface Plot
+
+
+def measure_angle(points_yx: np.ndarray, scale: tuple[float, float] = (1.0, 1.0)) -> float:
+    """Interior angle in degrees [0, 180] defined by 3 points ``[p1, vertex, p2]``.
+
+    ``scale`` is ``(sy, sx)`` so anisotropic pixel spacings are respected.
+    Returns ``nan`` if either arm has zero length.
+    """
+    pts = np.asarray(points_yx, dtype=float)
+    if pts.ndim != 2 or len(pts) < 3:
+        raise ValueError('measure_angle requires 3 points [arm1, vertex, arm2]')
+    pts = pts[:3, -2:] * np.asarray(scale, dtype=float)
+    v1 = pts[0] - pts[1]
+    v2 = pts[2] - pts[1]
+    n1 = float(np.linalg.norm(v1))
+    n2 = float(np.linalg.norm(v2))
+    if n1 == 0.0 or n2 == 0.0:
+        return float('nan')
+    cos_a = float(np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0))
+    return float(np.degrees(np.arccos(cos_a)))
+
+
+def surface_plot_mesh(
+    plane2d: np.ndarray,
+    *,
+    z_scale: float = 1.0,
+    downsample: int = 1,
+    smooth_sigma: float = 0.0,
+    scale_yx: tuple[float, float] = (1.0, 1.0),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build a napari Surface ``(vertices, faces, values)`` heightmap from a 2D image.
+
+    Vertices are in ``(z, y, x)`` order (napari 3D convention) where ``z`` is
+    intensity scaled relative to the spatial extent so default ``z_scale=1.0``
+    produces a well-proportioned 3D relief for any image dtype or range.
+    """
+    from scipy.ndimage import gaussian_filter
+
+    arr = np.asarray(plane2d, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError('surface_plot_mesh requires a 2D array')
+    if arr.shape[0] < 2 or arr.shape[1] < 2:
+        raise ValueError('surface_plot_mesh requires at least a 2x2 image')
+
+    if smooth_sigma > 0:
+        arr = gaussian_filter(arr, sigma=float(smooth_sigma))
+
+    step = max(1, int(downsample))
+    if step > 1:
+        arr = arr[::step, ::step]
+        if arr.shape[0] < 2 or arr.shape[1] < 2:
+            raise ValueError('downsample factor is too large for this image')
+
+    h, w = arr.shape
+    sy, sx = float(scale_yx[0]) * step, float(scale_yx[1]) * step
+    ys = np.arange(h, dtype=np.float32) * sy
+    xs = np.arange(w, dtype=np.float32) * sx
+    yy, xx = np.meshgrid(ys, xs, indexing='ij')
+
+    finite = np.isfinite(arr)
+    if np.any(finite):
+        vmin = float(np.min(arr[finite]))
+        vmax = float(np.max(arr[finite]))
+    else:
+        vmin, vmax = 0.0, 1.0
+    span = vmax - vmin
+    extent = max(float(h * sy), float(w * sx), 1.0)
+    height_scale = float(z_scale) * extent * 0.25
+    if span > 0:
+        zz = ((np.where(finite, arr, vmin) - vmin) / span) * height_scale
+    else:
+        zz = np.zeros_like(arr, dtype=np.float32)
+
+    vertices = np.column_stack([zz.ravel(), yy.ravel(), xx.ravel()]).astype(np.float32)
+    values = np.where(finite, arr, vmin).ravel().astype(np.float32)
+
+    # Vectorized two-triangle triangulation per grid cell
+    r = np.arange(h - 1, dtype=np.int32)[:, None]
+    c = np.arange(w - 1, dtype=np.int32)[None, :]
+    v00 = (r * w + c).ravel()
+    v01 = v00 + 1
+    v10 = v00 + w
+    v11 = v10 + 1
+    tri1 = np.column_stack([v00, v10, v01])
+    tri2 = np.column_stack([v01, v10, v11])
+    faces = np.vstack([tri1, tri2]).astype(np.int32)
+    return vertices, faces, values

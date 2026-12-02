@@ -19,6 +19,7 @@ from qtpy.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QListWidget,
+    QMenu,
     QMessageBox,
     QPushButton,
     QVBoxLayout,
@@ -56,6 +57,7 @@ class RoiManager(QWidget):
             ('Delete', self.delete, 'Delete selected entries (all if none selected)'),
             ('Rename…', self.rename, ''),
             ('Measure', self.measure, 'Measure selected (or all) ROIs on the current slice'),
+            ('Multi Measure', self.multi_measure, 'Measure selected (or all) ROIs across every slice/frame'),
             ('Multi Plot', self.multi_plot, 'Mean trace of each ROI through the stack'),
             ('From Labels', self.from_labels, 'One ROI per object in the Labels layer (current slice)'),
             ('To Labels', self.to_labels, 'Rasterise ROIs into a new Labels layer'),
@@ -67,6 +69,19 @@ class RoiManager(QWidget):
             b.setToolTip(tip)
             b.clicked.connect(lambda _=False, s=slot, t=text: self._run(t.split(' [')[0], s))
             buttons.addWidget(b)
+
+        more_btn = QPushButton('More ▸')
+        more_btn.setToolTip('Boolean ROI operations (OR, AND, XOR)')
+        more_menu = QMenu(more_btn)
+        for label, op in (
+            ('OR (Combine)', 'or'),
+            ('AND (Intersect)', 'and'),
+            ('XOR (Difference)', 'xor'),
+        ):
+            act = more_menu.addAction(label)
+            act.triggered.connect(lambda _=False, o=op, lbl=label: self._run(lbl, lambda: self.combine(o)))
+        more_btn.setMenu(more_menu)
+        buttons.addWidget(more_btn)
         self.show_all = QCheckBox('Show All', checked=True)
         self.show_all.toggled.connect(lambda _: self.refresh_overlay())
         self.show_labels = QCheckBox('Labels', checked=True)
@@ -200,8 +215,94 @@ class RoiManager(QWidget):
             if roi.kind in ('line', 'path'):
                 verts = np.asarray(roi.yx)[:, -2:] * np.asarray(scale_yx)
                 row['Length'] = float(np.linalg.norm(np.diff(verts, axis=0), axis=1).sum())
+                if roi.kind == 'path' and len(roi.yx) == 3:
+                    row['Angle'] = ops.measure_angle(roi.yx, scale=scale_yx)
             self.tiki.results.add_row(row)
         self.tiki.show_results()
+
+    def multi_measure(self) -> None:
+        """Measure selected (or all) ROIs across every slice/frame of the active image."""
+        viewer, image = self.tiki.require_image()
+        if not self.rois:
+            self._error('the ROI Manager is empty')
+        if image.ndim <= 2:
+            self.measure()
+            return
+        targets = self._targets()
+        target_rois = [self.rois[i] for i in targets]
+        shape2d = roi_mod.spatial_shape(image)
+        scale_yx = (float(image.scale[-2]), float(image.scale[-1]))
+        px_area = roi_mod.pixel_area(image)
+        info = axes_mod.get(image)
+        u = axes_mod.spatial_unit(info)
+        new_units = {'Area': f'{u}²', 'Length': u, 'X': u, 'Y': u, 'Perim.': u, 'Feret': u} if u else {}
+        self.tiki._sync_result_units(new_units)
+
+        masks = [roi.mask(shape2d) for roi in target_rois]
+        lengths = [
+            float(np.linalg.norm(np.diff(np.asarray(roi.yx)[:, -2:] * np.asarray(scale_yx), axis=0), axis=1).sum())
+            if roi.kind in ('line', 'path')
+            else None
+            for roi in target_rois
+        ]
+        angles = [
+            ops.measure_angle(roi.yx, scale=scale_yx) if (roi.kind == 'path' and len(roi.yx) == 3) else None
+            for roi in target_rois
+        ]
+        lead_shape = image.data.shape[: image.ndim - 2]
+        indices = list(np.ndindex(*lead_shape))
+        include = set(self.tiki.measurements)
+        img_name = image.name
+        is_rgb = bool(image.rgb)
+        data = image.data
+
+        def _compute(tick):
+            out_rows: list[dict] = []
+            total = len(indices)
+            for s_idx, lead in enumerate(indices):
+                plane = np.asarray(data[lead])
+                if is_rgb:
+                    plane = plane[..., :3].mean(axis=-1)
+                slice_label = ','.join(str(j + 1) for j in lead)
+                for roi, mask, length, angle in zip(target_rois, masks, lengths, angles):
+                    row = {'Label': img_name, 'ROI': roi.name, 'Slice': slice_label}
+                    row |= ops.mask_stats(plane, mask, px_area, scale=scale_yx, include=include)
+                    if length is not None:
+                        row['Length'] = length
+                    if angle is not None:
+                        row['Angle'] = angle
+                    out_rows.append(row)
+                if not tick(s_idx + 1, total):
+                    return None
+            return out_rows
+
+        rows, cancelled = self.tiki.run_task('Multi Measure', len(indices), _compute)
+        if cancelled or not rows:
+            self.tiki.status('Multi Measure cancelled')
+            return
+        self.tiki.results.add_rows(rows)
+        self.tiki.show_results()
+        self.tiki.status(f'Multi Measure: {len(target_rois)} ROIs × {len(indices)} slices ({len(rows)} rows)')
+
+    def combine(self, op: str) -> list[R.Roi]:
+        """Apply boolean ``op`` ('or', 'and', 'xor') to selected (or all) ROIs."""
+        viewer, image = self.tiki.require_image()
+        rows = self._targets()
+        if len(rows) < 2:
+            self._error(f'{op.upper()} needs at least two ROIs selected (or in the manager)')
+        shape2d = roi_mod.spatial_shape(image)
+        selected_rois = [self.rois[i] for i in rows]
+        combined = R.combine_rois(selected_rois, op, shape2d)
+        if not combined:
+            self._error(f'{op.upper()} produced an empty selection (no matching pixels)')
+        self.add(combined)
+        # Also display the first resulting polygon as the live selection on the image
+        layer = self.tiki.roi_layer(viewer)
+        layer.data = []
+        for r in combined:
+            layer.add(r.yx, shape_type=r.kind)
+        self.tiki.status(f'ROI Manager {op.upper()}: combined {len(rows)} ROIs → {len(combined)} ROI(s)')
+        return combined
 
     def multi_plot(self) -> None:
         viewer, image = self.tiki.require_image()

@@ -253,3 +253,45 @@ def labels_from_rois(rois: list[Roi], shape2d: tuple[int, int]) -> np.ndarray:
     for i, roi in enumerate(rois, start=1):
         out[roi.mask(shape2d)] = i
     return out
+
+
+def combine_rois(
+    rois: list[Roi],
+    op: str,
+    shape2d: tuple[int, int],
+    *,
+    tolerance: float = 0.5,
+) -> list[Roi]:
+    """Boolean combination (``'or'``, ``'and'``, ``'xor'``) of two or more ROIs.
+
+    Returns one polygon ``Roi`` per connected component of the combined mask,
+    or an empty list if the result is empty.
+    """
+    from scipy.ndimage import label as nd_label
+
+    op_key = op.strip().lower()
+    if op_key not in ('or', 'and', 'xor'):
+        raise ValueError(f'unknown boolean ROI operation {op!r} (expected or, and, xor)')
+    if len(rois) < 2:
+        raise ValueError('boolean ROI operations require at least two ROIs')
+
+    masks = [r.mask(shape2d) for r in rois]
+    if op_key == 'or':
+        combined = np.logical_or.reduce(masks)
+    elif op_key == 'and':
+        combined = np.logical_and.reduce(masks)
+    else:
+        combined = np.logical_xor.reduce(masks)
+
+    if not np.any(combined):
+        return []
+
+    labeled, n_comp = nd_label(combined)
+    label_tag = op_key.upper()
+    result = rois_from_labels(labeled, tolerance=tolerance, prefix=label_tag)
+    if len(result) == 1:
+        result[0].name = f'{label_tag}({len(rois)})'
+    else:
+        for idx, r in enumerate(result, start=1):
+            r.name = f'{label_tag}({len(rois)})-{idx}'
+    return result
