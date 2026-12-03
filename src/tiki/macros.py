@@ -571,7 +571,14 @@ class MacroAPI:
 
 # -------------------------------------------------------------------- running
 
-def run_code(app, code: str, filename: str = '<macro>', namespace: dict | None = None):
+def run_code(
+    app,
+    code: str,
+    filename: str = '<macro>',
+    namespace: dict | None = None,
+    *,
+    pause_recorder: bool = True,
+):
     """Execute macro ``code``; returns ``(ok, output_text, namespace)``.
 
     stdout/stderr are captured. Errors are reported as tracebacks trimmed to
@@ -583,7 +590,7 @@ def run_code(app, code: str, filename: str = '<macro>', namespace: dict | None =
     ns.setdefault('np', np)
     buffer = io.StringIO()
     ok = True
-    rec = getattr(app, 'recorder_window', None)
+    rec = getattr(app, 'recorder_window', None) if pause_recorder else None
     was_paused = rec.paused if rec is not None else False
     if rec is not None:
         rec.paused = True
@@ -1046,6 +1053,22 @@ class MacroRecorderWindow(QWidget):
         if self.paused or not code_line.strip():
             return
         self.text.appendPlainText(code_line.rstrip())
+
+    def record_block(self, code: str, comment: str | None = None) -> None:
+        """Append a multi-line code snippet (with optional header comment) to the recorder."""
+        cleaned = code.strip()
+        if self.paused or not cleaned:
+            return
+        parts = []
+        if comment and comment.strip():
+            for line in comment.strip().splitlines():
+                parts.append(f'# {line.strip()}')
+        parts.append(cleaned)
+        self.text.appendPlainText('\n'.join(parts))
+
+    def set_code(self, code: str) -> None:
+        """Replace the recorder contents with ``code``."""
+        self.text.setPlainText(code)
 
     def code(self) -> str:
         return self.text.toPlainText()

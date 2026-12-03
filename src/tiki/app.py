@@ -101,6 +101,8 @@ class Tiki(QMainWindow):
         self.console_window = None
         self.recorder_window = None
         self.sync_window = None
+        self.agent_bridge = None
+        self._agent_bridge_action = None
         self._angle_points: list[tuple[float, float]] = []
         self.traces: list = []  # open TracesWindows (exported by Send to Notebook)
         self._last_roi: tuple[np.ndarray, str] | None = None
@@ -142,6 +144,13 @@ class Tiki(QMainWindow):
             if name == self.tool:
                 action.setChecked(True)
         row.addStretch()
+        self.agent_indicator = QToolButton()
+        self.agent_indicator.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.agent_indicator.setAutoRaise(True)
+        self.agent_indicator.setCursor(Qt.PointingHandCursor)
+        self.agent_indicator.clicked.connect(lambda: self._run('Agent Bridge', self.toggle_agent_bridge))
+        self._update_agent_indicator()
+        row.addWidget(self.agent_indicator)
         self.setCentralWidget(central)
         self.status_label = QLabel()
         self.status_label.setMinimumWidth(420)
@@ -342,6 +351,14 @@ class Tiki(QMainWindow):
 
         m = mb.addMenu('&Plugins')
         self._add(m, 'Python Console…', self.show_console, 'Ctrl+Shift+J')
+        bridge_act = QAction('Agent Bridge (MCP / Live API)', self)
+        bridge_act.setCheckable(True)
+        bridge_act.setToolTip('Listen on a local user-only socket so AI agents (tiki-mcp) can inspect and drive this session')
+        bridge_act.toggled.connect(lambda checked: self._run('Agent Bridge', lambda: self.toggle_agent_bridge(checked)))
+        m.addAction(bridge_act)
+        self._agent_bridge_action = bridge_act
+        self._actions['Plugins>Agent Bridge'] = bridge_act
+        self._action_slots['Plugins>Agent Bridge'] = ('Agent Bridge', self.toggle_agent_bridge)
         m.addSeparator()
         macros = m.addMenu('Macros')
         self.macros_menu = macros
@@ -2237,6 +2254,92 @@ class Tiki(QMainWindow):
         self.console_window.input.setFocus()
         return self.console_window
 
+    def _agent_dot_icon(self, fill: str, border: str):
+        from qtpy.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+
+        size = 12
+        pm = QPixmap(size, size)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(QColor(fill))
+        p.setPen(QPen(QColor(border), 1.4))
+        p.drawEllipse(2, 2, size - 4, size - 4)
+        p.end()
+        return QIcon(pm)
+
+    def _update_agent_indicator(self) -> None:
+        btn = getattr(self, 'agent_indicator', None)
+        if btn is None:
+            return
+        b = self.agent_bridge
+        if b is not None and b.is_connected:
+            client = b.connected_client or 'Connected'
+            label = client if len(client) <= 16 else client[:15] + '…'
+            btn.setIcon(self._agent_dot_icon('#22c55e', '#15803d'))
+            btn.setText(f' {label}')
+            btn.setStyleSheet(
+                'QToolButton { color: #15803d; font-weight: 600; font-size: 11px; '
+                'padding: 2px 7px; border-radius: 10px; background: #ecfdf5; border: 1px solid #bbf7d0; }'
+                'QToolButton:hover { background: #dcfce7; }'
+            )
+            btn.setToolTip(f'Agent connected: {client}\nSocket: {b.socket_name}\nClick to stop Agent Bridge')
+            btn.setProperty('agentState', 'connected')
+        elif b is not None and b.is_running:
+            btn.setIcon(self._agent_dot_icon('#dcfce7', '#22c55e'))
+            btn.setText(' Agent')
+            btn.setStyleSheet(
+                'QToolButton { color: #166534; font-size: 11px; '
+                'padding: 2px 7px; border-radius: 10px; background: #f8fafc; border: 1px solid #cbd5e1; }'
+                'QToolButton:hover { background: #ecfdf5; }'
+            )
+            btn.setToolTip(f'Agent Bridge listening ({b.socket_name})\nWaiting for connection… Click to stop')
+            btn.setProperty('agentState', 'ready')
+        else:
+            btn.setIcon(self._agent_dot_icon('#e5e7eb', '#9ca3af'))
+            btn.setText(' Agent')
+            btn.setStyleSheet(
+                'QToolButton { color: #6b7280; font-size: 11px; '
+                'padding: 2px 7px; border-radius: 10px; border: 1px solid transparent; }'
+                'QToolButton:hover { background: #f3f4f6; border: 1px solid #d1d5db; }'
+            )
+            btn.setToolTip('Agent Bridge off — click to enable live MCP / AI agent control')
+            btn.setProperty('agentState', 'off')
+
+    def start_agent_bridge(self, name: str | None = None):
+        from .bridge import AgentBridge
+
+        if self.agent_bridge is None or (name and self.agent_bridge.socket_name != name):
+            if self.agent_bridge is not None:
+                self.agent_bridge.stop()
+            self.agent_bridge = AgentBridge(self, name=name, on_status_change=self._update_agent_indicator)
+        sock = self.agent_bridge.start()
+        if self._agent_bridge_action is not None:
+            self._agent_bridge_action.blockSignals(True)
+            self._agent_bridge_action.setChecked(True)
+            self._agent_bridge_action.blockSignals(False)
+        self._update_agent_indicator()
+        self.status(f'Agent Bridge listening ({sock}) — connect via tiki-mcp')
+        return self.agent_bridge
+
+    def stop_agent_bridge(self) -> None:
+        if self.agent_bridge is not None:
+            self.agent_bridge.stop()
+        if self._agent_bridge_action is not None:
+            self._agent_bridge_action.blockSignals(True)
+            self._agent_bridge_action.setChecked(False)
+            self._agent_bridge_action.blockSignals(False)
+        self._update_agent_indicator()
+        self.status('Agent Bridge stopped')
+
+    def toggle_agent_bridge(self, enabled: bool | None = None) -> bool:
+        want = (not (self.agent_bridge is not None and self.agent_bridge.is_running)) if enabled is None else bool(enabled)
+        if want:
+            self.start_agent_bridge()
+            return True
+        self.stop_agent_bridge()
+        return False
+
     def show_macros_folder(self) -> None:
         from qtpy.QtCore import QUrl
         from qtpy.QtGui import QDesktopServices
@@ -2567,6 +2670,8 @@ class Tiki(QMainWindow):
         srv = getattr(self, '_instance_server', None)
         if srv is not None:
             srv.close()
+        if self.agent_bridge is not None:
+            self.agent_bridge.stop()
         self.windows.close_all()
         self.results.close()
         for w in (self.contrast_window, self.threshold_window, self.roi_manager, self.console_window,

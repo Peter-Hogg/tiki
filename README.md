@@ -356,6 +356,19 @@ pixel value.
   measure ROIs over time
 - `.py` files in the macros folder become Plugins ▸ Macros menu items
 
+### AI Agent Bridge (MCP & Live Session API)
+
+- **Plugins ▸ Agent Bridge** (or click the **Agent** pill on the right of the
+  toolbar, or launch `tiki --agent-bridge`) opens an opt-in, user-only local
+  JSON-RPC bridge so external AI agents can inspect and drive your live TIKI
+  session while you watch
+- Zero-dependency stdio MCP server (`tiki-mcp` / `python -m tiki.mcp_server`)
+  exposing `tiki_state`, `tiki_snapshot` (PNG canvas inspection), `tiki_exec`
+  (live `MacroAPI` + NumPy execution with automatic macro recording),
+  `tiki_results`, `tiki_macro`, and `tiki_undo`
+- Live toolbar indicator turns green and displays the connected agent's name
+  (e.g. `Antigravity`, `Claude`, `tiki-mcp`, `CLI`) while active
+
 ### Send to Notebook
 
 - Exports the current window to a folder: labels, other layers, ROIs
@@ -415,6 +428,7 @@ pixel value.
 | Image → Stacks | Kymograph / Reslice… (from a line or path) | |
 | Analyze | Histogram / Set Scale… | <kbd>Ctrl</kbd>+<kbd>H</kbd> / — |
 | File | Open Recent | |
+| Plugins | Agent Bridge (MCP / Live API) | — |
 | Plugins → Macros | Record…, New / Edit / Run Macro…, macros folder (Python) | — / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> |
 | Analyze | Analyze Particles… (per-object table from a Labels layer) | |
 | Analyze → Traces | From ROI Manager / From Labels (cells × time) | |
@@ -465,6 +479,8 @@ src/tiki/
 ├── fft_noise.py Noise cleanup, FFT, Inverse FFT and Bandpass Filter
 ├── coloc.py     Colocalization metrics and cytofluorogram
 ├── batch.py     Batch Convert and Batch Macro over folders
+├── bridge.py    opt-in local JSON-RPC Agent Bridge & CLI client
+├── mcp_server.py zero-dependency stdio MCP server (tiki-mcp)
 ├── export.py    Send to Notebook
 ├── style.py     fixed light theme for TIKI windows
 └── icons.py     toolbar icon drawing

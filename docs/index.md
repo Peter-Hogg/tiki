@@ -92,6 +92,7 @@ workflows
 multidimensional-data
 roi-manager
 macros
+agent-bridge
 troubleshooting
 ```
 

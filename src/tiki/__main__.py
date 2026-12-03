@@ -40,6 +40,8 @@ def main(argv: list[str] | None = None) -> int:
                         help='add TIKI to the application menu (Linux): pin it to the dock, drop files on it')
     parser.add_argument('--uninstall-desktop', action='store_true', help='remove the application-menu launcher')
     parser.add_argument('--no-splash', action='store_true', help='skip the startup splash screen')
+    parser.add_argument('--agent-bridge', action='store_true',
+                        help='enable the local Agent Bridge for MCP / external AI agents')
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
 
     if args.install_desktop or args.uninstall_desktop:
@@ -97,6 +99,8 @@ def main(argv: list[str] | None = None) -> int:
     install_excepthook(tiki)
     if not args.new_instance:
         tiki._instance_server = instance.listen(tiki)
+    if args.agent_bridge:
+        tiki.start_agent_bridge()
     tiki.show()
     if splash_mod is not None:
         splash_mod.finish_splash(splash, app, tiki)
