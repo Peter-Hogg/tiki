@@ -627,6 +627,21 @@ def _not_running_error(target: str) -> BridgeNotRunningError:
     )
 
 
+def _discover_unix_sockets(target: str, explicit: bool) -> list[Path]:
+    """Return candidate user-owned Unix socket paths to try connecting to."""
+    tmp = Path(tempfile.gettempdir())
+    primary = tmp / target
+    candidates: list[Path] = []
+    if primary.exists():
+        candidates.append(primary)
+    if not explicit and hasattr(os, 'getuid'):
+        prefix = f'tiki-agent-{os.getuid()}-'
+        others = [p for p in tmp.glob(f'{prefix}*') if p != primary]
+        others.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+        candidates.extend(others)
+    return candidates
+
+
 def send_request(
     method: str,
     params: dict[str, Any] | None = None,
@@ -643,29 +658,38 @@ def send_request(
     payload = json.dumps(body).encode('utf-8') + b'\n'
 
     if os.name == 'posix' and hasattr(socket, 'AF_UNIX'):
-        sock_path = Path(tempfile.gettempdir()) / target
-        if not sock_path.exists():
+        explicit = bool(name or os.environ.get('TIKI_BRIDGE_SOCKET'))
+        candidates = _discover_unix_sockets(target, explicit=explicit)
+        if not candidates:
             raise _not_running_error(target)
-        try:
-            if hasattr(os, 'getuid') and sock_path.stat().st_uid != os.getuid():
-                raise _not_running_error(target)
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(timeout)
-                s.connect(str(sock_path))
-                s.sendall(payload)
-                chunks: list[bytes] = []
-                while True:
-                    chunk = s.recv(65536)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    if b'\n' in chunk:
-                        break
-        except BridgeError:
-            raise
-        except OSError as exc:
-            raise _not_running_error(target) from exc
-        raw = b''.join(chunks).split(b'\n', 1)[0]
+        raw = b''
+        last_err: OSError | None = None
+        for sock_path in candidates:
+            try:
+                if hasattr(os, 'getuid') and sock_path.stat().st_uid != os.getuid():
+                    continue
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(timeout)
+                    s.connect(str(sock_path))
+                    s.sendall(payload)
+                    chunks: list[bytes] = []
+                    while True:
+                        chunk = s.recv(65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        if b'\n' in chunk:
+                            break
+                raw = b''.join(chunks).split(b'\n', 1)[0]
+                last_err = None
+                break
+            except OSError as exc:
+                last_err = exc
+                continue
+        if last_err is not None or not raw:
+            if last_err is not None:
+                raise _not_running_error(target) from last_err
+            raise BridgeError('TIKI Agent Bridge closed the connection without a response')
     else:
         from qtpy.QtNetwork import QLocalSocket
 

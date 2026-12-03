@@ -278,6 +278,11 @@ class MacroAPI:
         self._app.results.add_row(values)
         self._app.show_results()
 
+    def measure_rows(self, rows: list[dict]) -> None:
+        """Add multiple rows to the Results table in a single batch update."""
+        self._app.results.add_rows(list(rows))
+        self._app.show_results()
+
     def open(self, path: str | Path):
         """Open an image file and return its napari viewer."""
         opened = self._app.open_paths([str(path)], raise_errors=True)
