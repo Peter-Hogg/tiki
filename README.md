@@ -176,9 +176,9 @@ pixel value.
   **Find Maxima…** (prominence detection with live preview and Point Selection,
   Single Points, Segmented Particles, List, and Count outputs)
 - **Process ▸ Filters**: **Convolve…** (editable kernels + presets), Gaussian
-  Blur, Mean, Median, Minimum, Maximum, Variance, Top Hat, Unsharp Mask (all
-  with live preview and physical kernel readout), and rolling-ball **Subtract
-  Background…**
+  Blur, Mean, Median, Minimum, Maximum, Variance, Top Hat, Unsharp Mask, Frangi
+  Vesselness (all with live preview and physical kernel readout), and
+  rolling-ball **Subtract Background…**
 - **Process ▸ Math…**: non-destructive scalar/unary math (`Add`, `Subtract`,
   `Multiply`, `Divide`, `Min`, `Max`, `Gamma`, `Log`, `Exp`, `Square`, `Sqrt`,
   `Abs`) on the current plane or whole stack
@@ -416,7 +416,7 @@ pixel value.
 | Image | Duplicate… | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> |
 | Image → Stacks | Z Project… / Make Substack… / Bin… / Hyperstack to Stack / Concatenate… / Images to Stack… / Reverse / Remove Slices… | |
 | Process | Smooth / Sharpen / Find Edges / Edge Detection… / Find Maxima… | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> / — / — / — / — |
-| Process → Filters | Convolve…, Gaussian Blur…, Mean…, Median…, Minimum…, Maximum…, Variance…, Top Hat…, Unsharp Mask… | |
+| Process → Filters | Convolve…, Gaussian Blur…, Mean…, Median…, Minimum…, Maximum…, Variance…, Top Hat…, Unsharp Mask…, Frangi Vesselness… | |
 | Process → Noise | Despeckle, Remove Outliers…, Remove NaNs…, Add Noise, Add Specified Noise…, Salt and Pepper | |
 | Process → FFT | FFT, Inverse FFT, Bandpass Filter… | |
 | Process → Batch | Convert…, Run Macro… | |

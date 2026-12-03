@@ -110,6 +110,21 @@ FILTERS = {
         lambda plane, sigma, weight: ops.unsharp_mask(plane, sigma, weight),
         lambda vol, z_ratio, sigma, weight: ops.unsharp_mask_3d(vol, sigma, z_ratio, weight),
     ),
+    'frangi': FilterSpec(
+        'Frangi Vesselness', 'frangi',
+        [
+            Param('sigma_min', 'Min sigma:', 1.0, 0.5, 50, 0.5, 1, ' px'),
+            Param('sigma_max', 'Max sigma:', 6.0, 0.5, 50, 1.0, 1, ' px'),
+            Param('sigma_step', 'Sigma step:', 1.0, 0.5, 10, 0.5, 1, ' px'),
+        ],
+        [('black_ridges', 'Dark ridges (light background)', False)],
+        lambda plane, sigma_min, sigma_max, sigma_step, black_ridges=False: ops.frangi_filter(
+            plane, sigma_min, sigma_max, sigma_step, black_ridges
+        ),
+        lambda vol, z_ratio, sigma_min, sigma_max, sigma_step, black_ridges=False: ops.frangi_3d(
+            vol, z_ratio, sigma_min, sigma_max, sigma_step, black_ridges
+        ),
+    ),
     'background': FilterSpec(
         'Subtract Background', 'bgsub',
         [Param('radius', 'Rolling ball radius:', 50.0, 1, 1000, 5, 1, ' px')],

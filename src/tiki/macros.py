@@ -328,7 +328,7 @@ class MacroAPI:
             axes_mod.apply(v, ly, info)
 
     def filter(self, key: str, whole_stack: bool = True, three_d: bool = False, **params):
-        """Run a TIKI filter ('gaussian', 'mean', 'median', 'minimum', 'maximum', 'variance', 'tophat', 'unsharp', 'background')."""
+        """Run a TIKI filter ('gaussian', 'mean', 'median', 'minimum', 'maximum', 'variance', 'tophat', 'unsharp', 'frangi', 'background')."""
         from . import filters
 
         viewer, image = self.viewer(), self.layer()

@@ -1167,3 +1167,26 @@ def test_ai_seg_uv_streams_lazily_with_warm_worker(monkeypatch):
 
 
 
+
+
+def test_frangi_filter_2d_and_3d_highlights_ridges():
+    # Bright horizontal ridge on dark background
+    img = np.zeros((48, 48), dtype=np.float32)
+    img[22:26, 4:44] = 100.0
+    out_bright = ops.frangi_filter(img, sigma_min=1.0, sigma_max=4.0, sigma_step=1.0, black_ridges=False)
+    assert out_bright.dtype == np.float32
+    assert out_bright.shape == img.shape
+    assert out_bright[24, 24] > out_bright[6, 24] * 5.0
+
+    # Dark ridge on bright background
+    inv = 100.0 - img
+    out_dark = ops.frangi_filter(inv, sigma_min=1.0, sigma_max=4.0, sigma_step=1.0, black_ridges=True)
+    assert out_dark[24, 24] > out_dark[6, 24] * 5.0
+
+    # 3D anisotropic volume with a bright tube along X
+    vol = np.zeros((10, 32, 32), dtype=np.float32)
+    vol[4:6, 14:18, 4:28] = 100.0
+    out3d = ops.frangi_3d(vol, z_ratio=0.5, sigma_min=1.0, sigma_max=3.0, sigma_step=1.0, black_ridges=False)
+    assert out3d.dtype == np.float32
+    assert out3d.shape == vol.shape
+    assert out3d[5, 16, 16] > out3d[1, 4, 16] * 5.0

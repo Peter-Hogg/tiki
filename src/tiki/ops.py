@@ -838,6 +838,50 @@ def gaussian_3d(volume: np.ndarray, sigma: float, z_ratio: float) -> np.ndarray:
     return gaussian_filter(np.asarray(volume, dtype=np.float32), (sigma * z_ratio, sigma, sigma))
 
 
+def _frangi_sigmas(sigma_min: float, sigma_max: float, sigma_step: float) -> list[float]:
+    s_min = max(float(sigma_min), 0.25)
+    s_max = max(float(sigma_max), s_min)
+    s_step = max(float(sigma_step), 0.25)
+    vals = list(np.arange(s_min, s_max + 1e-6, s_step, dtype=float))
+    return vals or [s_min]
+
+
+def frangi_filter(
+    plane: np.ndarray,
+    sigma_min: float = 1.0,
+    sigma_max: float = 6.0,
+    sigma_step: float = 1.0,
+    black_ridges: bool = False,
+) -> np.ndarray:
+    """Multiscale Frangi vesselness / tubular ridge filter (2D, float32)."""
+    from skimage.filters import frangi
+
+    arr = np.nan_to_num(np.asarray(plane, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    sigmas = _frangi_sigmas(sigma_min, sigma_max, sigma_step)
+    return np.asarray(frangi(arr, sigmas=sigmas, black_ridges=bool(black_ridges)), dtype=np.float32)
+
+
+def frangi_3d(
+    volume: np.ndarray,
+    z_ratio: float,
+    sigma_min: float = 1.0,
+    sigma_max: float = 6.0,
+    sigma_step: float = 1.0,
+    black_ridges: bool = False,
+) -> np.ndarray:
+    """Multiscale Frangi vesselness / tubular ridge filter in 3D (anisotropic Z)."""
+    from skimage.filters import frangi
+
+    arr = np.nan_to_num(np.asarray(volume, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    xy_sigmas = _frangi_sigmas(sigma_min, sigma_max, sigma_step)
+    zr = float(z_ratio) if (z_ratio and z_ratio > 0) else 1.0
+    if abs(zr - 1.0) > 1e-3:
+        sigmas = [(max(s * zr, 0.25), s, s) for s in xy_sigmas]
+    else:
+        sigmas = xy_sigmas
+    return np.asarray(frangi(arr, sigmas=sigmas, black_ridges=bool(black_ridges)), dtype=np.float32)
+
+
 def median_3d(volume: np.ndarray, radius: float, z_ratio: float) -> np.ndarray:
     """Median over an ellipsoid of ``radius`` x/y pixels (z radius scaled by voxel shape)."""
     from scipy.ndimage import median_filter as _median

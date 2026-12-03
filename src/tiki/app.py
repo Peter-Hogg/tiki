@@ -292,6 +292,7 @@ class Tiki(QMainWindow):
         self._add(filt, 'Variance…', lambda: self.filter_dialog('variance'))
         self._add(filt, 'Top Hat…', lambda: self.filter_dialog('tophat'))
         self._add(filt, 'Unsharp Mask…', lambda: self.filter_dialog('unsharp'))
+        self._add(filt, 'Frangi Vesselness…', lambda: self.filter_dialog('frangi'))
         noise_menu = m.addMenu('Noise')
         self._add(noise_menu, 'Despeckle', lambda: self._fft_noise('despeckle_command'))
         self._add(noise_menu, 'Remove Outliers…', lambda: self._fft_noise('remove_outliers_dialog'))
