@@ -25,7 +25,7 @@ The pill on the right side of the toolbar shows live connection status and acts
 as a one-click toggle:
 
 - **Gray dot (`Agent`):** Bridge is off.
-- **Light mint dot (`Agent`):** Bridge is listening and waiting for a client.
+- **Orange dot (`Agent`):** Bridge is on and listening for a client.
 - **Green dot (`<Client>`):** An agent is actively connected (displays the
   agent's name, e.g. `Antigravity`, `Claude`, `tiki-mcp`, or `CLI`).
 

@@ -2286,14 +2286,14 @@ class Tiki(QMainWindow):
             btn.setToolTip(f'Agent connected: {client}\nSocket: {b.socket_name}\nClick to stop Agent Bridge')
             btn.setProperty('agentState', 'connected')
         elif b is not None and b.is_running:
-            btn.setIcon(self._agent_dot_icon('#dcfce7', '#22c55e'))
+            btn.setIcon(self._agent_dot_icon('#f97316', '#c2410c'))
             btn.setText(' Agent')
             btn.setStyleSheet(
-                'QToolButton { color: #166534; font-size: 11px; '
-                'padding: 2px 7px; border-radius: 10px; background: #f8fafc; border: 1px solid #cbd5e1; }'
-                'QToolButton:hover { background: #ecfdf5; }'
+                'QToolButton { color: #c2410c; font-weight: 600; font-size: 11px; '
+                'padding: 2px 7px; border-radius: 10px; background: #fff7ed; border: 1px solid #fed7aa; }'
+                'QToolButton:hover { background: #ffedd5; }'
             )
-            btn.setToolTip(f'Agent Bridge listening ({b.socket_name})\nWaiting for connection… Click to stop')
+            btn.setToolTip(f'Agent Bridge ON (listening on {b.socket_name})\nWaiting for agent… Click to stop')
             btn.setProperty('agentState', 'ready')
         else:
             btn.setIcon(self._agent_dot_icon('#e5e7eb', '#9ca3af'))
