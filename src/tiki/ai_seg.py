@@ -39,7 +39,7 @@ from .layer_select import LayerCombo
 BACKENDS: dict[str, dict] = {
     'Cellpose': {
         'package': 'cellpose',
-        'uv_pkgs': ['cellpose', 'numpy'],
+        'uv_pkgs': ['cellpose>=3.0,<5', 'numpy>=1.26,<3'],
         'uv_env': {},
         'models': ['cyto3', 'nuclei', 'cyto2', 'cpsam'],
         'supports_3d': True,
@@ -47,7 +47,7 @@ BACKENDS: dict[str, dict] = {
     },
     'StarDist': {
         'package': 'stardist',
-        'uv_pkgs': ['stardist', 'tensorflow', 'tf-keras', 'numpy'],
+        'uv_pkgs': ['stardist>=0.9,<1', 'tensorflow>=2.15,<2.20', 'tf-keras>=2.15,<2.20', 'numpy>=1.26,<3'],
         'uv_env': {'TF_USE_LEGACY_KERAS': '1'},
         'models': ['2D_versatile_fluo', '2D_versatile_he', '2D_paper_dsb2018'],
         'supports_3d': False,

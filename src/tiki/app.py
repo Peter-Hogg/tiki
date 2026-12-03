@@ -103,6 +103,7 @@ class Tiki(QMainWindow):
         self.sync_window = None
         self.agent_bridge = None
         self._agent_bridge_action = None
+        self._agent_exec_action = None
         self._angle_points: list[tuple[float, float]] = []
         self.traces: list = []  # open TracesWindows (exported by Send to Notebook)
         self._last_roi: tuple[np.ndarray, str] | None = None
@@ -360,6 +361,15 @@ class Tiki(QMainWindow):
         self._agent_bridge_action = bridge_act
         self._actions['Plugins>Agent Bridge'] = bridge_act
         self._action_slots['Plugins>Agent Bridge'] = ('Agent Bridge', self.toggle_agent_bridge)
+
+        exec_act = QAction('Allow Agent Python Execution', self)
+        exec_act.setCheckable(True)
+        exec_act.setToolTip('Allow connected agents to run Python code (tiki_exec) with your user permissions; off = read-only until approved')
+        exec_act.toggled.connect(lambda checked: self._run('Allow Agent Python Execution', lambda: self.set_agent_exec_allowed(checked)))
+        m.addAction(exec_act)
+        self._agent_exec_action = exec_act
+        self._actions['Plugins>Allow Agent Python Execution'] = exec_act
+        self._action_slots['Plugins>Allow Agent Python Execution'] = ('Allow Agent Python Execution', self.set_agent_exec_allowed)
         m.addSeparator()
         macros = m.addMenu('Macros')
         self.macros_menu = macros
@@ -2277,6 +2287,7 @@ class Tiki(QMainWindow):
         if b is not None and b.is_connected:
             client = b.connected_client or 'Connected'
             label = client if len(client) <= 16 else client[:15] + '…'
+            mode = 'Python execution enabled' if b.allow_exec else 'Read-only (asks before exec)'
             btn.setIcon(self._agent_dot_icon('#22c55e', '#15803d'))
             btn.setText(f' {label}')
             btn.setStyleSheet(
@@ -2284,9 +2295,10 @@ class Tiki(QMainWindow):
                 'padding: 2px 7px; border-radius: 10px; background: #ecfdf5; border: 1px solid #bbf7d0; }'
                 'QToolButton:hover { background: #dcfce7; }'
             )
-            btn.setToolTip(f'Agent connected: {client}\nSocket: {b.socket_name}\nClick to stop Agent Bridge')
+            btn.setToolTip(f'Agent connected: {client}\nMode: {mode}\nSocket: {b.socket_name}\nClick to stop Agent Bridge')
             btn.setProperty('agentState', 'connected')
         elif b is not None and b.is_running:
+            mode = 'Python execution enabled' if b.allow_exec else 'Read-only (asks before exec)'
             btn.setIcon(self._agent_dot_icon('#f97316', '#c2410c'))
             btn.setText(' Agent')
             btn.setStyleSheet(
@@ -2294,7 +2306,7 @@ class Tiki(QMainWindow):
                 'padding: 2px 7px; border-radius: 10px; background: #fff7ed; border: 1px solid #fed7aa; }'
                 'QToolButton:hover { background: #ffedd5; }'
             )
-            btn.setToolTip(f'Agent Bridge ON (listening on {b.socket_name})\nWaiting for agent… Click to stop')
+            btn.setToolTip(f'Agent Bridge ON ({mode})\nSocket: {b.socket_name}\nWaiting for agent… Click to stop')
             btn.setProperty('agentState', 'ready')
         else:
             btn.setIcon(self._agent_dot_icon('#e5e7eb', '#9ca3af'))
@@ -2306,14 +2318,58 @@ class Tiki(QMainWindow):
             )
             btn.setToolTip('Agent Bridge off — click to enable live MCP / AI agent control')
             btn.setProperty('agentState', 'off')
+        if self._agent_exec_action is not None:
+            checked = bool(b is not None and b.allow_exec)
+            self._agent_exec_action.blockSignals(True)
+            self._agent_exec_action.setChecked(checked)
+            self._agent_exec_action.blockSignals(False)
 
-    def start_agent_bridge(self, name: str | None = None):
+    def _confirm_agent_exec(self, client: str, code: str) -> bool:
+        """Prompt the user once before allowing an agent to run Python via tiki_exec."""
+        snippet = '\n'.join(code.strip().splitlines()[:8])
+        if len(code.strip().splitlines()) > 8:
+            snippet += '\n…'
+        ans = QMessageBox.question(
+            self,
+            'Allow Agent Python Execution?',
+            f'Agent "{client}" is requesting to run Python code in this TIKI session.\n\n'
+            'Warning: Python code runs with full access to your user account '
+            '(files, environment, and open windows).\n\n'
+            f'First request:\n{snippet}\n\n'
+            'Allow Python execution for this Agent Bridge session?',
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return ans == QMessageBox.Yes
+
+    def set_agent_exec_allowed(self, allowed: bool | None = None) -> bool:
+        if self.agent_bridge is None:
+            want = True if allowed is None else bool(allowed)
+            if want:
+                self.start_agent_bridge(allow_exec=True)
+            return want
+        want = (not self.agent_bridge.allow_exec) if allowed is None else bool(allowed)
+        self.agent_bridge.allow_exec = want
+        self._update_agent_indicator()
+        self.status('Agent Python execution enabled' if want else 'Agent Bridge set to read-only mode')
+        return want
+
+    def start_agent_bridge(self, name: str | None = None, *, allow_exec: bool = False):
         from .bridge import AgentBridge
 
         if self.agent_bridge is None or (name and self.agent_bridge.socket_name != name):
             if self.agent_bridge is not None:
                 self.agent_bridge.stop()
-            self.agent_bridge = AgentBridge(self, name=name, on_status_change=self._update_agent_indicator)
+            self.agent_bridge = AgentBridge(
+                self,
+                name=name,
+                on_status_change=self._update_agent_indicator,
+                allow_exec=allow_exec,
+                confirm_exec=self._confirm_agent_exec,
+            )
+        else:
+            if allow_exec:
+                self.agent_bridge.allow_exec = True
         sock = self.agent_bridge.start()
         if self._agent_bridge_action is not None:
             self._agent_bridge_action.blockSignals(True)

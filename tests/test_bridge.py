@@ -81,7 +81,7 @@ def test_bridge_state_and_results(tiki_app):
 
 def test_bridge_exec_records_macro_and_persists_namespace(tiki_app):
     _open_sample_image(tiki_app)
-    b = tiki_app.start_agent_bridge(name=f'tiki-test-{uuid.uuid4().hex[:8]}')
+    b = tiki_app.start_agent_bridge(name=f'tiki-test-{uuid.uuid4().hex[:8]}', allow_exec=True)
 
     # 1. Successful step is executed live and recorded with comment
     r1 = b.handle('exec', {
@@ -129,7 +129,7 @@ def test_bridge_macro_replace_save_and_open_editor(tiki_app, tmp_path):
 
 def test_bridge_snapshot_returns_valid_png(tiki_app, tmp_path):
     _open_sample_image(tiki_app)
-    b = tiki_app.start_agent_bridge(name=f'tiki-test-{uuid.uuid4().hex[:8]}')
+    b = tiki_app.start_agent_bridge(name=f'tiki-test-{uuid.uuid4().hex[:8]}', allow_exec=True)
     b.handle('exec', {'code': 'tiki.threshold(200, 2000)', 'record': False})
 
     png_path = tmp_path / 'snap.png'
@@ -221,3 +221,60 @@ def test_bridge_socket_roundtrip_and_mcp_server(tiki_app, qtbot):
     )
     assert err_resp['result']['isError'] is True
     assert 'Agent Bridge' in err_resp['result']['content'][0]['text']
+
+
+def test_bridge_token_auth_and_readonly_exec_guard(tiki_app, qtbot, tmp_path, monkeypatch):
+    import os
+    import stat
+
+    monkeypatch.setenv('TIKI_CONFIG_DIR', str(tmp_path))
+    _open_sample_image(tiki_app)
+    sock = f'tiki-test-{uuid.uuid4().hex[:8]}'
+    b = tiki_app.start_agent_bridge(name=sock)  # allow_exec=False by default
+
+    # Token file exists with 0600 permissions on POSIX
+    tfile = bridge.token_path(sock)
+    assert tfile.is_file()
+    if os.name == 'posix':
+        assert stat.S_IMODE(tfile.stat().st_mode) == 0o600
+
+    def _run_in_thread(fn):
+        box: dict = {}
+
+        def worker():
+            try:
+                box['result'] = fn()
+            except BaseException as exc:
+                box['error'] = exc
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        qtbot.waitUntil(lambda: not t.is_alive(), timeout=5000)
+        if 'error' in box:
+            raise box['error']
+        return box['result']
+
+    # Wrong token is rejected
+    with pytest.raises(bridge.BridgeError, match='Unauthorized'):
+        _run_in_thread(lambda: bridge.send_request('ping', name=sock, timeout=2.0, token='wrong-token'))
+
+    # Read-only mode: ping works with valid auto-loaded token, exec is denied if confirm returns False
+    pong = _run_in_thread(lambda: bridge.send_request('ping', name=sock, timeout=2.0))
+    assert pong['allow_exec'] is False
+
+    b._confirm_exec = lambda _client, _code: False
+    with pytest.raises(PermissionError, match='read-only'):
+        b.handle('exec', {'code': 'print("blocked")'})
+    assert b.allow_exec is False
+
+    # Approving confirmation unlocks allow_exec for the session and syncs menu action
+    b._confirm_exec = lambda _client, _code: True
+    res = b.handle('exec', {'code': 'print("approved")', 'record': False})
+    assert res['ok'] is True
+    assert 'approved' in res['output']
+    assert b.allow_exec is True
+    assert tiki_app._agent_exec_action.isChecked()
+
+    # Stopping bridge removes the token file
+    tiki_app.stop_agent_bridge()
+    assert not tfile.exists()

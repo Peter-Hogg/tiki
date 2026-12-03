@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>An ImageJ-style toolbar for napari.</strong><br>
-  Familiar tools and workflows, backed by Python image processing.
+  <strong>An open-source, Python-native microscopy analysis environment inspired by ImageJ.</strong><br>
+  Interactive image processing, calibrated analysis, reproducible macros, and AI-assisted workflows—built on napari.
 </p>
 
 <p align="center">
@@ -40,14 +40,17 @@
 
 ## What is TIKI?
 
-**TIKI Is Kinda ImageJ.** It is a small, persistent toolbar that opens and
-controls napari image windows. Commands operate on the last selected window
-and its active layer, giving ImageJ users a familiar “current image” workflow
-without embedding ImageJ or Java.
+**TIKI Is Kinda ImageJ.** It is an open-source, Python-native microscopy
+analysis environment inspired by ImageJ, built as a persistent global toolbar
+that drives napari image windows. Commands operate on the last selected window
+and its active layer—bringing interactive image processing, physical
+calibration-aware measurements, reproducible Python macros, and live AI-agent
+automation (via MCP) into one cohesive application without embedding ImageJ or
+Java.
 
 TIKI is not intended to reproduce every Fiji plugin. Its goal is to make the
-everyday microscopy loop—open, inspect, draw, measure, project and plot—fast
-and approachable in Python.
+everyday microscopy loop—open, inspect, calibrate, segment, measure, plot, and
+automate—fast, reproducible, and approachable in Python.
 
 ## Download & Install
 

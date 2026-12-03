@@ -42,6 +42,8 @@ PREVIEW_NAME = 'sam preview'
 PROMPTS_NAME = 'sam prompts'
 BOX_NAME = 'sam box'
 
+SAM_UV_PKGS: list[str] = ['ultralytics>=8.3,<9', 'numpy>=1.26,<3']
+
 SAM_MODELS: dict[str, str] = {
     'SAM 2.1 Tiny (fast)': 'sam2.1_t.pt',
     'SAM 2.1 Small': 'sam2.1_s.pt',
@@ -248,14 +250,21 @@ class _SamSidecar:
             cmd = [sys.executable, str(script)]
         else:
             uv_bin = shutil.which('uv')
-            cmd = [uv_bin, 'run', '--no-project', '--with', 'ultralytics', '--with', 'numpy', 'python', str(script)]
+            cmd = [uv_bin, 'run', '--no-project']
+            for pkg in SAM_UV_PKGS:
+                cmd.extend(['--with', pkg])
+            cmd.extend(['python', str(script)])
         cache_base = Path(os.environ.get('XDG_CACHE_HOME') or (Path.home() / '.cache'))
         weights_dir = cache_base / 'tiki' / 'sam'
         try:
             weights_dir.mkdir(parents=True, exist_ok=True)
             proc_cwd = str(weights_dir)
-        except OSError:
+        except OSError as exc:
             proc_cwd = self._tmpdir.name
+            sys.stderr.write(
+                f'[TIKI SAM] Could not create weights cache {weights_dir} ({exc}); '
+                f'falling back to temporary directory {proc_cwd}\n'
+            )
         if self._on_status:
             self._on_status('Starting SAM worker (first run downloads model/PyTorch)…')
         proc = subprocess.Popen(

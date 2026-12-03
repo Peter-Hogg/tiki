@@ -74,13 +74,41 @@ python -m tiki.bridge macro open_editor
 Pass `--socket <name>` (or set `TIKI_BRIDGE_SOCKET`) to target a specific TIKI
 instance, and `--client <name>` to label your connection on the toolbar pill.
 
-## Reproducible macros & safety
+## Security & Threat Model
 
-- **Clean macro recording:** Only successful `tiki_exec` calls are recorded into
-  the Macro Recorder—failed trial-and-error attempts are skipped, and the agent
-  can distill exploratory steps into a final script via `tiki_macro(action="replace")`.
-- **Local & user-only:** The bridge uses `QLocalServer.UserAccessOption` on a
-  per-user, per-display socket (`tiki-agent-<uid>-<display>`) and executes
-  requests on the Qt main thread.
+```{warning}
+**Enabling Python execution (`tiki_exec`) grants full user-level code execution.**
+Code executed through `tiki_exec` runs inside TIKI's Python process with the same
+filesystem, network, and OS permissions as your user account (identical to running
+a local Python script or TIKI macro).
+```
+
+### Realistic threats to keep in mind
+- **Prompt injection:** If an AI agent connected to TIKI reads untrusted content
+  (such as a malicious filename, image metadata header, macro comment, or external
+  web page), that content could attempt to steer the agent into calling `tiki_exec`
+  with unintended Python code.
+- **Same-user local processes:** While the bridge is enabled, any process running
+  under your OS user account that can read `~/.config/tiki/bridge_*.token` could
+  send requests to the local socket. Turn the bridge **off** (click the toolbar
+  pill until it turns gray) when you are not actively using an agent.
+
+### Built-in safeguards
+- **Opt-in by default:** The bridge never listens until you explicitly enable it
+  (toolbar pill, **Plugins → Agent Bridge**, or `--agent-bridge`).
+- **Local, user-only socket:** Uses `QLocalServer.UserAccessOption` on a per-user,
+  per-display local socket (`tiki-agent-<uid>-<display>`)—no TCP port is opened
+  and other OS users cannot connect.
+- **Per-session bearer token (`0600`):** Every time the bridge starts, it
+  generates a fresh 256-bit random token written to a user-only (`0600`) file in
+  `~/.config/tiki/` and deleted on stop. Every RPC request must present this
+  token; `tiki-mcp` and `python -m tiki.bridge` read it automatically.
+- **Read-only until approved:** By default, the bridge allows read-only
+  inspection (`tiki_state`, `tiki_snapshot`, `tiki_results`) and prompts with a
+  confirmation dialog the first time an agent requests `tiki_exec` (you can also
+  toggle **Plugins → Allow Agent Python Execution** manually at any time).
+- **Clean, auditable macro recording:** Only successful `tiki_exec` calls are
+  recorded into the Macro Recorder—failed attempts are skipped, and you can
+  inspect every line executed.
 - **Zero extra dependencies:** Both `tiki.bridge` and `tiki.mcp_server` rely
   only on Qt and the Python standard library.

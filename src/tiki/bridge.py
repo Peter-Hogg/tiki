@@ -9,10 +9,12 @@ live in napari, and record clean steps into the Macro Recorder.
 from __future__ import annotations
 
 import base64
+import hmac
 import io
 import json
 import os
 import re
+import secrets
 import socket
 import sys
 import tempfile
@@ -41,6 +43,46 @@ def bridge_socket_name() -> str:
     display = os.environ.get('WAYLAND_DISPLAY') or os.environ.get('DISPLAY') or 'default'
     safe_display = re.sub(r'[^A-Za-z0-9_.-]', '_', display)
     return f'tiki-agent-{uid}-{safe_display}'
+
+
+def token_path(socket_name: str) -> Path:
+    """Path to the user-only (0600) per-session bearer token file for ``socket_name``."""
+    cfg = Path(os.environ.get('TIKI_CONFIG_DIR') or (Path.home() / '.config' / 'tiki'))
+    safe = re.sub(r'[^A-Za-z0-9_.-]', '_', socket_name)
+    return cfg / f'bridge_{safe}.token'
+
+
+def _write_token_file(path: Path, token: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == 'posix':
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (token + '\n').encode('utf-8'))
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    else:
+        path.write_text(token + '\n', encoding='utf-8')
+
+
+def _read_token_file(socket_name: str) -> str | None:
+    env_tok = os.environ.get('TIKI_BRIDGE_TOKEN')
+    if env_tok:
+        return env_tok.strip()
+    p = token_path(socket_name)
+    try:
+        if p.is_file():
+            return p.read_text(encoding='utf-8').strip() or None
+    except OSError:
+        return None
+    return None
 
 
 def _json_safe(obj: Any) -> Any:
@@ -154,10 +196,20 @@ class AgentBridge:
 
     ACTIVE_TIMEOUT_S = 60.0
 
-    def __init__(self, app, name: str | None = None, on_status_change=None):
+    def __init__(
+        self,
+        app,
+        name: str | None = None,
+        on_status_change=None,
+        *,
+        allow_exec: bool = False,
+        confirm_exec=None,
+    ):
         self.app = app
         self.socket_name = name or bridge_socket_name()
         self._on_status_change = on_status_change
+        self.allow_exec = bool(allow_exec)
+        self._confirm_exec = confirm_exec
         self._server = None
         self._active_conns: set = set()
         self._pending: deque[tuple[Any, bytes]] = deque()
@@ -166,6 +218,8 @@ class AgentBridge:
         self.connected_client: str | None = None
         self.last_activity: float = 0.0
         self._idle_timer = None
+        self.token: str | None = None
+        self._token_file: Path | None = None
 
     @property
     def is_running(self) -> bool:
@@ -260,6 +314,9 @@ class AgentBridge:
             server.deleteLater()
             raise BridgeError(f'Could not start Agent Bridge on {self.socket_name!r}: {err}')
         self._server = server
+        self.token = secrets.token_urlsafe(32)
+        self._token_file = token_path(self.socket_name)
+        _write_token_file(self._token_file, self.token)
         timer = QTimer(self.app)
         timer.setInterval(5000)
         timer.timeout.connect(self._check_idle)
@@ -299,6 +356,13 @@ class AgentBridge:
         self._pending.clear()
         self.connected_client = None
         self.last_activity = 0.0
+        self.token = None
+        if self._token_file is not None:
+            try:
+                self._token_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._token_file = None
         try:
             from qtpy.QtNetwork import QLocalServer
 
@@ -324,6 +388,14 @@ class AgentBridge:
             if not isinstance(req, dict):
                 return {'id': None, 'ok': False, 'error': 'request must be a JSON object'}
             req_id = req.get('id')
+            if self.token is not None:
+                provided = str(req.get('token') or '')
+                if not hmac.compare_digest(provided, self.token):
+                    return {
+                        'id': req_id,
+                        'ok': False,
+                        'error': 'Unauthorized: invalid or missing Agent Bridge session token',
+                    }
             method = str(req.get('method', ''))
             params = req.get('params') or {}
             if not isinstance(params, dict):
@@ -361,6 +433,7 @@ class AgentBridge:
             'version': updates.current_version(),
             'pid': os.getpid(),
             'socket': self.socket_name,
+            'allow_exec': self.allow_exec,
             'active_window': active.title if active is not None else None,
             'windows': [v.title for v in self.app.windows.viewers],
         }
@@ -439,6 +512,7 @@ class AgentBridge:
         rec = self.app.recorder_window
         state: dict[str, Any] = {
             'active_window': active.title if active is not None else None,
+            'allow_exec': self.allow_exec,
             'windows': windows,
             'rois': rois,
             'results': {
@@ -498,6 +572,17 @@ class AgentBridge:
 
         if not isinstance(code, str) or not code.strip():
             raise ValueError('code must be a non-empty Python string')
+        if not self.allow_exec:
+            approved = False
+            if self._confirm_exec is not None:
+                approved = bool(self._confirm_exec(self.connected_client or 'Agent', code))
+            if not approved:
+                raise PermissionError(
+                    'Python execution (tiki_exec) is disabled in read-only mode. '
+                    'Enable Plugins > Allow Agent Python Execution in TIKI (or approve the prompt).'
+                )
+            self.allow_exec = True
+            self._notify_status()
         if reset_namespace:
             self._namespace.clear()
 
@@ -649,13 +734,19 @@ def send_request(
     name: str | None = None,
     timeout: float = 30.0,
     client: str | None = None,
+    token: str | None = None,
 ) -> dict[str, Any]:
     """Send a JSON-RPC request to a running TIKI Agent Bridge and return ``result``."""
     target = name or bridge_socket_name()
-    body: dict[str, Any] = {'id': 1, 'method': method, 'params': params or {}}
-    if client:
-        body['client'] = str(client)
-    payload = json.dumps(body).encode('utf-8') + b'\n'
+
+    def _build_payload(sock_name: str) -> bytes:
+        tok = token if token is not None else _read_token_file(sock_name)
+        body: dict[str, Any] = {'id': 1, 'method': method, 'params': params or {}}
+        if client:
+            body['client'] = str(client)
+        if tok:
+            body['token'] = tok
+        return json.dumps(body).encode('utf-8') + b'\n'
 
     if os.name == 'posix' and hasattr(socket, 'AF_UNIX'):
         explicit = bool(name or os.environ.get('TIKI_BRIDGE_SOCKET'))
@@ -668,6 +759,7 @@ def send_request(
             try:
                 if hasattr(os, 'getuid') and sock_path.stat().st_uid != os.getuid():
                     continue
+                payload = _build_payload(sock_path.name)
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                     s.settimeout(timeout)
                     s.connect(str(sock_path))
@@ -693,6 +785,7 @@ def send_request(
     else:
         from qtpy.QtNetwork import QLocalSocket
 
+        payload = _build_payload(target)
         sock = QLocalSocket()
         sock.connectToServer(target)
         if not sock.waitForConnected(500):
