@@ -34,6 +34,11 @@
   <sub><b>Interactive SAM &amp; AI Segmentation:</b> segment structures live with box and <code>+</code>/<code>−</code> point prompts in <b>Interactive SAM</b> (SAM 2.1 / SAM 1) or run one-click <b>Cellpose</b> and <b>StarDist</b>—all via isolated <code>uv</code> environments with zero base-install bloat.</sub>
 </p>
 
+<p align="center">
+  <img src="assets/demo-agent.gif" alt="TIKI Live Agent Bridge via MCP driving retinal vessel segmentation and recording a Python macro" width="760"><br>
+  <sub><b>Live AI Agent Bridge (MCP):</b> connect Antigravity, Claude, or Cursor to an open TIKI session via <code>tiki-mcp</code>—watch the agent inspect images, segment structures live, verify via snapshots, and record a reproducible Python macro.</sub>
+</p>
+
 > [!NOTE]
 > TIKI is an early prototype. The core workflow works, but interfaces and
 > shortcuts may change while it is tested on real microscopy data.
