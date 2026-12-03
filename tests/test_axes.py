@@ -178,6 +178,54 @@ def test_save_tiff_labels_and_unknown_axes_and_ome(tmp_path):
     assert meta_unk['axes'].roles == '?YX' and not meta_unk['axes'].confident
 
 
+def test_save_tiff_streams_lazy_planes_and_cancels(tmp_path):
+    """Streaming save_tiff never materializes a full lazy volume and cleans up on cancel."""
+    raw = np.arange(2 * 4 * 8 * 8, dtype=np.uint16).reshape(2, 4, 8, 8)
+
+    class LazyOnlyPlanes:
+        shape = raw.shape
+        dtype = raw.dtype
+        ndim = raw.ndim
+
+        def __init__(self):
+            self.reads = 0
+
+        def __array__(self, *args, **kwargs):
+            raise AssertionError('full array materialization should not happen')
+
+        def __getitem__(self, idx):
+            self.reads += 1
+            return raw[idx]
+
+    info = axes.AxesInfo(
+        [
+            axes.Axis('C', 2),
+            axes.Axis('Z', 4, 0.5, 'µm'),
+            axes.Axis('Y', 8, 0.25, 'µm'),
+            axes.Axis('X', 8, 0.25, 'µm'),
+        ],
+        'test',
+        True,
+    )
+    lazy = LazyOnlyPlanes()
+    ticks = []
+    out = tmp_path / 'streamed.tif'
+    io.save_tiff(out, lazy, axes=info, progress=lambda d, t: (ticks.append((d, t)) or True))
+    assert lazy.reads == 8
+    assert ticks[0] == (0, 8) and ticks[-1] == (8, 8)
+    back, meta = io.read_image(out)
+    assert meta['axes'].roles == 'ZCYX'
+    assert np.array_equal(back, np.transpose(raw, (1, 0, 2, 3)))
+
+    # Cancellation stops early and leaves no destination or temp file behind.
+    lazy2 = LazyOnlyPlanes()
+    cancelled_out = tmp_path / 'cancelled.tif'
+    io.save_tiff(cancelled_out, lazy2, axes=info, progress=lambda d, t: d < 2)
+    assert lazy2.reads == 2
+    assert not cancelled_out.exists()
+    assert [p.name for p in tmp_path.iterdir()] == ['streamed.tif']
+
+
 def test_read_sequence_natural_sort_and_lazy(tmp_path):
     seq = tmp_path / 'seq'
     seq.mkdir()

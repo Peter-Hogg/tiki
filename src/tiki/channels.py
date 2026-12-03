@@ -82,10 +82,11 @@ def split(viewer, image: Image) -> list[Image]:
         layer_name = f'C{k + 1} ({cname})-{stem}' if cname else f'C{k + 1}-{stem}'
         meta = {
             'axes': rest.to_dict(),
-            'path': image.metadata.get('path'),
             'split_from': image,
             'channel': k,
         }
+        if image.metadata.get('path'):
+            meta['path'] = image.metadata['path']
         if cname:
             meta['channel_name'] = cname
         if 'acquisition' in image.metadata:

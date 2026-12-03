@@ -995,12 +995,41 @@ class Tiki(QMainWindow):
     def windows_close_all(self) -> None:
         self.windows.close_all()
 
-    def save_layer(self, path: str | Path, layer=None, viewer=None, merge_split: bool = False) -> Path:
+    @staticmethod
+    def _plane_count(data, axes_info=None, rgb: bool = False) -> int:
+        shape = tuple(int(s) for s in data.shape)
+        plane_ndim = 3 if rgb else 2
+        if axes_info is not None:
+            is_rgb = len(shape) == len(axes_info.axes) + 1 and shape[-1] in (3, 4)
+            plane_ndim = 3 if is_rgb else 2
+        lead = shape[:-plane_ndim] if len(shape) > plane_ndim else ()
+        return max(1, int(np.prod(lead))) if lead else 1
+
+    def save_layer(self, path: str | Path, layer=None, viewer=None, merge_split: bool = False) -> Path | None:
         from . import contrast
+
+        class _StackedChannels:
+            """Lazy view that stacks split-channel layers along ``axis`` without copying."""
+
+            def __init__(self, layers, axis: int):
+                self._layers = layers
+                self._axis = axis
+                base = tuple(int(s) for s in layers[0].data.shape)
+                self.shape = base[:axis] + (len(layers),) + base[axis:]
+                self.dtype = np.result_type(*(ly.data.dtype for ly in layers))
+                self.ndim = len(self.shape)
+
+            def __getitem__(self, idx):
+                if not isinstance(idx, tuple):
+                    idx = (idx,)
+                ch = idx[self._axis]
+                rest = idx[: self._axis] + idx[self._axis + 1 :]
+                return self._layers[ch].data[rest]
 
         viewer = viewer or self.windows.active
         if viewer is None:
             raise TikiError('no image open')
+        dst = Path(path)
         if merge_split:
             parts = sorted(
                 [ly for ly in viewer.layers if isinstance(ly, Image) and 'split_from' in ly.metadata],
@@ -1012,7 +1041,7 @@ class Tiki(QMainWindow):
             info = axes_mod.get(original)
             c = info.index('C')
             if c is None or len(parts) != original.data.shape[c]:
-                data = np.stack([np.asarray(ly.data) for ly in parts], axis=0)
+                data = _StackedChannels(parts, axis=0)
                 p_info = axes_mod.get(parts[0])
                 info = axes_mod.AxesInfo(
                     [axes_mod.Axis('C', len(parts))] + list(p_info.axes),
@@ -1020,20 +1049,29 @@ class Tiki(QMainWindow):
                     p_info.confident,
                 )
             else:
-                data = np.stack([np.asarray(ly.data) for ly in parts], axis=c)
+                data = _StackedChannels(parts, axis=c)
                 info = axes_mod.fit(info, data.shape)
             luts = [contrast.layer_lut_bytes(ly) for ly in parts]
             ch_names = [ly.metadata.get('channel_name') or '' for ly in parts]
-            io.save_tiff(
-                path,
-                data,
-                axes=info,
-                luts=luts,
-                channel_names=ch_names if any(ch_names) else None,
+            total = self._plane_count(data, info)
+            _, cancelled = self.run_task(
+                f'Saving {dst.name}',
+                total,
+                lambda tick: io.save_tiff(
+                    path,
+                    data,
+                    axes=info,
+                    luts=luts,
+                    channel_names=ch_names if any(ch_names) else None,
+                    progress=tick,
+                ),
             )
+            if cancelled:
+                self.status(f'Cancelled saving {dst.name}')
+                return None
             self.record(f'tiki.save_tiff({str(path)!r}, merge_split=True)')
             self.status(f'Saved hyperstack {path}')
-            return Path(path)
+            return dst
 
         if layer is None:
             active = viewer.layers.selection.active
@@ -1064,9 +1102,17 @@ class Tiki(QMainWindow):
                             info = cand
                 if info is None:
                     info = axes_mod.guess(shape)
-            io.save_tiff(path, layer.data, axes=info)
+            total = self._plane_count(layer.data, info)
+            _, cancelled = self.run_task(
+                f'Saving {dst.name}',
+                total,
+                lambda tick: io.save_tiff(path, layer.data, axes=info, progress=tick),
+            )
+            if cancelled:
+                self.status(f'Cancelled saving {dst.name}')
+                return None
             self.status(f'Saved labels "{layer.name}" to {path}')
-            return Path(path)
+            return dst
 
         info = axes_mod.get(layer)
         luts = None
@@ -1075,10 +1121,26 @@ class Tiki(QMainWindow):
         ch_names = layer.metadata.get('channel_names')
         if not ch_names and layer.metadata.get('channel_name'):
             ch_names = [layer.metadata['channel_name']]
-        io.save_tiff(path, layer.data, axes=info, luts=luts, channel_names=ch_names)
+        total = self._plane_count(layer.data, info, rgb=bool(layer.rgb))
+        _, cancelled = self.run_task(
+            f'Saving {dst.name}',
+            total,
+            lambda tick: io.save_tiff(
+                path, layer.data, axes=info, luts=luts, channel_names=ch_names, progress=tick
+            ),
+        )
+        if cancelled:
+            self.status(f'Cancelled saving {dst.name}')
+            return None
         self.record(f'tiki.save_tiff({str(path)!r})')
         self.status(f'Saved {path}')
-        return Path(path)
+        return dst
+
+    @staticmethod
+    def _default_tiff_name(layer) -> str:
+        raw = layer.metadata.get('path') or layer.name or 'image'
+        p = Path(raw)
+        return p.with_suffix('.tif').name if p.name else 'image.tif'
 
     def save_as(self) -> None:
         viewer = self.windows.active
@@ -1120,13 +1182,13 @@ class Tiki(QMainWindow):
             mode, target = what.currentData()
             if mode == 'merge':
                 merge_split = True
-                default_name = Path(target.metadata.get('path', target.name)).with_suffix('.tif').name
+                default_name = self._default_tiff_name(target)
             else:
                 chosen = target
-                default_name = Path(chosen.metadata.get('path', chosen.name)).with_suffix('.tif').name
+                default_name = self._default_tiff_name(chosen)
         else:
             chosen = savable[0]
-            default_name = Path(chosen.metadata.get('path', chosen.name)).with_suffix('.tif').name
+            default_name = self._default_tiff_name(chosen)
 
         path, _ = QFileDialog.getSaveFileName(
             self, 'Save As TIFF', default_name, 'TIFF (*.tif *.tiff);;OME-TIFF (*.ome.tif)'

@@ -732,7 +732,7 @@ def format_image_info(viewer, image) -> tuple[str, str]:
 
     lines = [
         f'Title:         {image.name}',
-        f'Path:          {image.metadata.get("path", "(not saved)")}',
+        f'Path:          {image.metadata.get("path") or "(not saved)"}',
         f'Shape:         {tuple(int(s) for s in data.shape)}',
         f'Type:          {data.dtype}',
         f'Size:          {nbytes / 2**20:.2f} MB{backing}',

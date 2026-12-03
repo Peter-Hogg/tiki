@@ -1064,39 +1064,158 @@ def _lut_to_ome_color(lut: np.ndarray) -> int:
     return rgba - (1 << 32) if rgba >= (1 << 31) else rgba
 
 
+class _SaveCancelled(Exception):
+    """Internal signal raised when a save progress callback requests cancellation."""
+
+
+def _array_minmax(data) -> tuple[int, int]:
+    """Compute ``(min, max)`` without materializing huge lazy or memmap arrays."""
+    shape = tuple(int(s) for s in data.shape)
+    dt = np.dtype(data.dtype)
+    nbytes = int(np.prod(shape)) * dt.itemsize
+    if len(shape) > 2 and (hasattr(data, 'compute') or isinstance(data, np.memmap) or nbytes > 64 * 2**20):
+        lo = None
+        hi = None
+        for idx in np.ndindex(shape[:-2]):
+            plane = np.asarray(data[idx])
+            if plane.size == 0:
+                continue
+            p_lo = int(plane.min())
+            p_hi = int(plane.max())
+            lo = p_lo if lo is None else min(lo, p_lo)
+            hi = p_hi if hi is None else max(hi, p_hi)
+        return (0, 0) if lo is None else (lo, hi)
+    arr = np.asarray(data)
+    return int(arr.min()), int(arr.max())
+
+
+def _resolve_tiff_dtype(data) -> tuple[np.dtype, bool]:
+    """Return ``(target_dtype, scale_bool)`` without materializing lazy arrays."""
+    dt = np.dtype(data.dtype)
+    if dt == np.float64:
+        return np.dtype(np.float32), False
+    if dt == np.bool_:
+        return np.dtype(np.uint8), True
+    if np.issubdtype(dt, np.integer) and dt not in (np.uint8, np.uint16):
+        if int(np.prod(data.shape)) == 0:
+            return np.dtype(np.uint16), False
+        lo, hi = _array_minmax(data)
+        if lo >= 0 and hi <= 65535:
+            return np.dtype(np.uint16), False
+        if dt == np.int64 and lo >= -(2**31) and hi < 2**31:
+            return np.dtype(np.int32), False
+    return dt, False
+
+
+def _convert_plane(plane, target_dtype: np.dtype, scale_bool: bool) -> np.ndarray:
+    arr = np.asarray(plane)
+    if scale_bool:
+        return np.ascontiguousarray(arr.astype(np.uint8) * 255)
+    if arr.dtype != target_dtype:
+        return np.ascontiguousarray(arr.astype(target_dtype))
+    return np.ascontiguousarray(arr)
+
+
+def _imwrite_streaming(
+    target: Path,
+    data,
+    *,
+    target_dtype: np.dtype,
+    scale_bool: bool,
+    rgb: bool,
+    lead_perm: list[int] | None = None,
+    progress=None,
+    allow_bigtiff: bool = True,
+    **kwargs,
+) -> None:
+    """Write ``data`` to ``target`` plane-by-plane so large/lazy stacks use O(1 plane) RAM."""
+    shape = tuple(int(s) for s in data.shape)
+    plane_ndim = 3 if rgb else 2
+    n_lead = len(shape) - plane_ndim
+
+    if n_lead <= 0 or int(np.prod(shape)) == 0:
+        if progress is not None and progress(0, 1) is False:
+            raise _SaveCancelled()
+        arr = _convert_plane(data, target_dtype, scale_bool)
+        if allow_bigtiff and arr.nbytes >= int(3.5 * 2**30):
+            kwargs.setdefault('bigtiff', True)
+        tifffile.imwrite(target, arr, **kwargs)
+        if progress is not None:
+            progress(1, 1)
+        return
+
+    if lead_perm is None:
+        lead_perm = list(range(n_lead))
+    out_lead_shape = tuple(shape[i] for i in lead_perm)
+    out_shape = out_lead_shape + shape[-plane_ndim:]
+    inv_lead = [0] * n_lead
+    for out_pos, src_pos in enumerate(lead_perm):
+        inv_lead[src_pos] = out_pos
+    total = int(np.prod(out_lead_shape))
+
+    if allow_bigtiff and int(np.prod(out_shape)) * target_dtype.itemsize >= int(3.5 * 2**30):
+        kwargs.setdefault('bigtiff', True)
+
+    def _planes():
+        for done, out_idx in enumerate(np.ndindex(out_lead_shape)):
+            if progress is not None and progress(done, total) is False:
+                raise _SaveCancelled()
+            src_idx = tuple(out_idx[inv_lead[i]] for i in range(n_lead))
+            yield _convert_plane(data[src_idx], target_dtype, scale_bool)
+        if progress is not None:
+            progress(total, total)
+
+    tifffile.imwrite(target, _planes(), shape=out_shape, dtype=target_dtype, **kwargs)
+
+
 def _write_tiff_to(
     target: Path,
-    arr: np.ndarray,
+    data,
     *,
+    target_dtype: np.dtype,
+    scale_bool: bool,
     want_ome: bool,
     scale: tuple | None = None,
     axes: axes_mod.AxesInfo | None = None,
     luts: list[np.ndarray] | None = None,
     channel_names: list[str] | None = None,
+    progress=None,
 ) -> None:
+    shape = tuple(int(s) for s in data.shape)
     if axes is None:
+        rgb = len(shape) >= 3 and shape[-1] in (3, 4)
         kwargs: dict = {}
         if scale is not None and len(scale) >= 2:
             sy, sx = float(scale[-2]), float(scale[-1])
             if sx > 0 and sy > 0:
                 kwargs['resolution'] = (1.0 / sx, 1.0 / sy)
-            if arr.ndim >= 3 and len(scale) >= 3 and not want_ome and float(scale[-3]) > 0:
+            if len(shape) >= 3 and len(scale) >= 3 and not want_ome and float(scale[-3]) > 0:
                 kwargs['metadata'] = {'spacing': float(scale[-3])}
         if want_ome:
-            tifffile.imwrite(target, arr, ome=True, **kwargs)
+            _imwrite_streaming(
+                target, data, target_dtype=target_dtype, scale_bool=scale_bool,
+                rgb=rgb, progress=progress, ome=True, **kwargs,
+            )
         else:
-            tifffile.imwrite(target, arr, imagej=arr.dtype != np.int64, **kwargs)
+            use_ij = target_dtype != np.int64
+            _imwrite_streaming(
+                target, data, target_dtype=target_dtype, scale_bool=scale_bool,
+                rgb=rgb, progress=progress, allow_bigtiff=not use_ij, imagej=use_ij, **kwargs,
+            )
         return
 
-    rgb = arr.ndim == len(axes.axes) + 1 and arr.shape[-1] in (3, 4)
-    expected_shape = arr.shape[:-1] if rgb else arr.shape
+    rgb = len(shape) == len(axes.axes) + 1 and shape[-1] in (3, 4)
+    expected_shape = shape[:-1] if rgb else shape
     if axes.problems(expected_shape):
-        _write_tiff_to(target, arr, want_ome=want_ome, scale=scale, axes=None)
+        _write_tiff_to(
+            target, data, target_dtype=target_dtype, scale_bool=scale_bool,
+            want_ome=want_ome, scale=scale, axes=None, progress=progress,
+        )
         return
 
     # ImageJ hyperstack mode only supports 3-sample uint8 RGB; fall back to OME-TIFF
     # for uint16/float32 RGB or 4-sample RGBA.
-    if rgb and (arr.dtype != np.uint8 or arr.shape[-1] != 3):
+    if rgb and (target_dtype != np.uint8 or shape[-1] != 3):
         want_ome = True
 
     def _axis(role: str):
@@ -1136,7 +1255,7 @@ def _write_tiff_to(
                 ome_meta['TimeIncrementUnit'] = t_ax.unit
         c_idx = axes.index('C')
         if c_idx is not None and not rgb:
-            n_ch = arr.shape[c_idx]
+            n_ch = shape[c_idx]
             ch_dict: dict = {}
             if channel_names and len(channel_names) == n_ch:
                 ch_dict['Name'] = [str(n) for n in channel_names]
@@ -1147,7 +1266,10 @@ def _write_tiff_to(
             if ch_dict:
                 ome_meta['Channel'] = ch_dict
         ome_kwargs = {'photometric': 'minisblack'} if not rgb else {}
-        tifffile.imwrite(target, arr, ome=True, metadata=ome_meta, **ome_kwargs)
+        _imwrite_streaming(
+            target, data, target_dtype=target_dtype, scale_bool=scale_bool,
+            rgb=rgb, progress=progress, ome=True, metadata=ome_meta, **ome_kwargs,
+        )
         return
 
     if '?' in axes.roles[:-2]:
@@ -1163,13 +1285,16 @@ def _write_tiff_to(
                 res_kw['resolutionunit'] = res_unit
         if not rgb:
             res_kw['photometric'] = 'minisblack'
-        tifffile.imwrite(target, arr, imagej=False, **res_kw)
+        _imwrite_streaming(
+            target, data, target_dtype=target_dtype, scale_bool=scale_bool,
+            rgb=rgb, progress=progress, imagej=False, **res_kw,
+        )
         return
 
     rank = {'T': 0, 'Z': 1, 'C': 2, 'Y': 3, 'X': 4}
     perm = sorted(range(len(axes.axes)), key=lambda i: rank[axes.axes[i].role])
-    if perm != list(range(len(axes.axes))):
-        arr = np.transpose(arr, perm + ([arr.ndim - 1] if rgb else []))
+    lead_perm = perm[:-2]
+    out_shape = tuple(shape[i] for i in perm) + ((shape[-1],) if rgb else ())
     canon_roles = ''.join(axes.axes[i].role for i in perm)
     ij_meta: dict = {'axes': canon_roles + ('S' if rgb else '')}
     ij_kwargs: dict = {}
@@ -1189,46 +1314,45 @@ def _write_tiff_to(
     if luts is not None and not rgb:
         valid_luts = [np.asarray(lut, dtype=np.uint8) for lut in luts if np.asarray(lut).shape == (3, 256)]
         if len(valid_luts) == len(luts):
-            if 'C' in canon_roles and len(valid_luts) == arr.shape[canon_roles.index('C')]:
+            if 'C' in canon_roles and len(valid_luts) == out_shape[canon_roles.index('C')]:
                 ij_meta['LUTs'] = valid_luts
                 ij_meta['mode'] = 'composite'
             elif 'C' not in canon_roles and len(valid_luts) == 1:
                 ij_meta['LUTs'] = valid_luts
 
-    tifffile.imwrite(target, arr, imagej=True, metadata=ij_meta, **ij_kwargs)
+    _imwrite_streaming(
+        target, data, target_dtype=target_dtype, scale_bool=scale_bool,
+        rgb=rgb, lead_perm=lead_perm, progress=progress, allow_bigtiff=False,
+        imagej=True, metadata=ij_meta, **ij_kwargs,
+    )
 
 
 def save_tiff(
     path: str | Path,
-    data: np.ndarray,
+    data,
     scale: tuple | None = None,
     axes: axes_mod.AxesInfo | None = None,
     luts: list[np.ndarray] | None = None,
     channel_names: list[str] | None = None,
+    progress=None,
 ) -> None:
     """Write a calibrated ImageJ hyperstack or OME-TIFF atomically.
 
-    Writing to a sibling temporary file first avoids truncating ``path`` before
-    reading ``data`` when ``data`` is a memory-mapped view or lazy Dask array
-    backed by ``path`` itself (which otherwise triggers ``SIGBUS`` / 0-byte loss).
+    Streams plane-by-plane so large memory-mapped or lazy Dask stacks do not
+    materialize a full copy in RAM. Writing to a sibling temporary file first
+    avoids truncating ``path`` before reading ``data`` when ``data`` is backed
+    by ``path`` itself (which otherwise triggers ``SIGBUS`` / 0-byte loss).
     """
     import tempfile
 
     dst = Path(path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    arr = np.asarray(data)
-    if arr.dtype == np.float64:
-        arr = arr.astype(np.float32)
-    elif arr.dtype == np.bool_:
-        arr = arr.astype(np.uint8) * 255
-    elif np.issubdtype(arr.dtype, np.integer) and arr.dtype not in (np.uint8, np.uint16):
-        if arr.size == 0 or (int(arr.min()) >= 0 and int(arr.max()) <= 65535):
-            arr = arr.astype(np.uint16)
-        elif arr.dtype == np.int64 and int(arr.min()) >= -(2**31) and int(arr.max()) < 2**31:
-            arr = arr.astype(np.int32)
+    if not hasattr(data, 'shape') or not hasattr(data, 'dtype'):
+        data = np.asarray(data)
+    target_dtype, scale_bool = _resolve_tiff_dtype(data)
 
     low_name = dst.name.lower()
-    want_ome = low_name.endswith(('.ome.tif', '.ome.tiff')) or arr.dtype not in (
+    want_ome = low_name.endswith(('.ome.tif', '.ome.tiff')) or target_dtype not in (
         np.uint8,
         np.uint16,
         np.float32,
@@ -1246,14 +1370,19 @@ def save_tiff(
     try:
         _write_tiff_to(
             tmp_path,
-            arr,
+            data,
+            target_dtype=target_dtype,
+            scale_bool=scale_bool,
             want_ome=want_ome,
             scale=scale,
             axes=axes,
             luts=luts,
             channel_names=channel_names,
+            progress=progress,
         )
         os.replace(tmp_path, dst)
+    except _SaveCancelled:
+        return
     finally:
         if tmp_path.exists():
             try:

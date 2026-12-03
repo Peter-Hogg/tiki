@@ -1005,6 +1005,54 @@ def test_save_hyperstack_split_channels_and_labels(tiki, hyperstack, tmp_path):
     assert lab_back[6, 6] == 7 and lab_meta['axes'].scale == pytest.approx([0.25, 0.25])
 
 
+def test_save_as_handles_none_path_metadata(tiki, accept_dialogs, monkeypatch, tmp_path):
+    from qtpy.QtWidgets import QComboBox, QFileDialog
+
+    from tiki import app as app_mod
+
+    hyper = np.zeros((2, 16, 16), dtype=np.uint16)
+    v = _open_with_axes(tiki, hyper, 'CYX', 'unsaved_stack')
+    tiki.split_channels()
+    # Explicitly simulate a layer with 'path': None in metadata as well.
+    c1 = v.layers['C1-unsaved_stack']
+    assert 'path' not in c1.metadata
+    c1.metadata['path'] = None
+
+    seen_defaults = []
+    out = tmp_path / 'single_layer.tif'
+
+    def fake_save_dialog(parent, title, default_name, filt):
+        seen_defaults.append(default_name)
+        return str(out), filt
+
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', staticmethod(fake_save_dialog))
+    monkeypatch.setattr(app_mod.QFileDialog, 'getSaveFileName', staticmethod(fake_save_dialog))
+
+    def pick_c1(dlg):
+        cb = dlg.findChild(QComboBox)
+        idx = next(i for i in range(cb.count()) if cb.itemData(i) == ('layer', c1))
+        cb.setCurrentIndex(idx)
+
+    accept_dialogs['configure'] = pick_c1
+    tiki.save_as()
+    assert seen_defaults == ['C1-unsaved_stack.tif']
+    assert out.exists()
+
+    # Single-layer branch with 'path': None
+    accept_dialogs['configure'] = None
+    v2 = _open_with_axes(tiki, np.zeros((16, 16), dtype=np.uint16), 'YX', 'single_none')
+    v2.layers[0].metadata['path'] = None
+    out2 = tmp_path / 'single_none.tif'
+    monkeypatch.setattr(
+        app_mod.QFileDialog,
+        'getSaveFileName',
+        staticmethod(lambda parent, title, default_name, filt: (seen_defaults.append(default_name) or str(out2), filt)),
+    )
+    tiki.save_as()
+    assert seen_defaults[-1] == 'single_none.tif'
+    assert out2.exists()
+
+
 def test_motion_correction_dialog_dual_channel(tiki, accept_dialogs):
     from qtpy.QtCore import Qt
     from qtpy.QtWidgets import QComboBox
