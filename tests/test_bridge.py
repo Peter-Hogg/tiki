@@ -278,3 +278,233 @@ def test_bridge_token_auth_and_readonly_exec_guard(tiki_app, qtbot, tmp_path, mo
     # Stopping bridge removes the token file
     tiki_app.stop_agent_bridge()
     assert not tfile.exists()
+
+
+def test_state_intensity_stats_and_dynamic_macro_api(tiki_app):
+    _open_sample_image(tiki_app)
+    b = tiki_app.start_agent_bridge(name=f'tiki-test-{uuid.uuid4().hex[:8]}')
+
+    st = b.handle('state', {'include_commands': True, 'include_stats': True})
+    ly = st['windows'][0]['layers'][0]
+    assert 'stats' in ly
+    assert ly['stats']['min'] == 0.0
+    assert ly['stats']['max'] == 900.0
+    assert ly['stats']['p99'] >= 500.0
+    assert 0.0 < ly['stats']['nonzero_frac'] < 0.5
+    assert ly['stats']['saturated_frac'] == 0.0
+
+    # Dynamic introspection includes newer MacroAPI methods & tiki.ops
+    api_doc = st['macro_api']
+    assert 'tiki.filter(' in api_doc
+    assert 'tiki.threshold(' in api_doc
+    assert 'tiki.analyze_particles(' in api_doc
+    assert 'tiki.ops functions:' in api_doc
+    assert 'filter' in st['safe_api_methods']
+
+
+def test_snapshot_modes_crops_and_layer_isolation(tiki_app):
+    # 3D stack (Z, Y, X) for montage + contours + side_by_side + bbox/roi crop
+    stack = np.zeros((5, 64, 64), dtype=np.uint16)
+    for z in range(5):
+        stack[z, 16:32, 16:32] = 200 + z * 100
+    tiki_app.open_data(stack, 'stack.tif')
+    b = tiki_app.start_agent_bridge(name=f'tiki-test-{uuid.uuid4().hex[:8]}', allow_exec=True)
+    b.handle('exec', {'code': 'tiki.threshold(150, 2000, scope="plane")', 'record': False})
+    b.handle('exec', {'code': 'tiki.add_roi([[16, 16], [16, 32], [32, 32], [32, 16]], name="cell1")', 'record': False})
+
+    # Contours mode
+    s_contours = b.handle('snapshot', {'mode': 'contours', 'max_size': 128})
+    assert s_contours['mode'] == 'contours'
+    assert base64.b64decode(s_contours['base64']).startswith(b'\x89PNG\r\n\x1a\n')
+
+    # Side-by-side is ~2x wider than raw plane (64 + 2 + 64 = 130)
+    s_sbs = b.handle('snapshot', {'mode': 'side_by_side', 'max_size': 256})
+    assert s_sbs['width'] == 130 and s_sbs['height'] == 64
+
+    # Montage across Z slices produces a multi-tile grid wider than a single 64px slice
+    s_mont = b.handle('snapshot', {'mode': 'montage', 'montage_slices': 4, 'max_size': 512})
+    assert s_mont['width'] > 64 and s_mont['height'] > 64
+
+    # Pixel bbox crop
+    s_crop = b.handle('snapshot', {'bbox': [10, 10, 30, 34], 'max_size': 256})
+    assert s_crop['width'] == 24 and s_crop['height'] == 20
+
+    # ROI crop
+    s_roi = b.handle('snapshot', {'roi_index': 0, 'max_size': 256})
+    assert s_roi['width'] <= 64 and s_roi['height'] <= 64
+
+    # Layer isolation restores original visibility afterwards
+    viewer = tiki_app.windows.active
+    orig_vis = [bool(ly.visible) for ly in viewer.layers]
+    b.handle('snapshot', {'layers': ['stack.tif'], 'max_size': 64})
+    assert [bool(ly.visible) for ly in viewer.layers] == orig_vis
+
+
+def test_safe_view_tiered_permissions_action_and_pause(tiki_app):
+    stack = np.zeros((4, 48, 48), dtype=np.uint16)
+    stack[:, 12:28, 12:28] = 600
+    tiki_app.open_data(stack, 'vol.tif')
+    b = tiki_app.start_agent_bridge(name=f'tiki-test-{uuid.uuid4().hex[:8]}')  # readonly by default
+
+    # tiki_view works in readonly mode without enabling exec
+    v = b.handle('view', {
+        'step': [2, 0, 0],
+        'auto_contrast': True,
+        'opacity': 0.85,
+        'colormap': 'Fire',
+    })
+    assert v['current_step'][0] == 2
+    assert v['layer']['opacity'] == pytest.approx(0.85)
+
+    # tiki_action blocked in readonly when confirm_api rejects
+    b._confirm_api = lambda _c, _call: False
+    with pytest.raises(PermissionError, match='TIKI API'):
+        b.handle('action', {'method': 'threshold', 'params': {'lower': 200, 'upper': 1000}})
+
+    # Approving confirm_api upgrades to 'api' mode (still NOT 'exec'!)
+    b._confirm_api = lambda _c, _call: True
+    act = b.handle('action', {
+        'method': 'threshold',
+        'params': {'lower': 200, 'upper': 1000},
+        'comment': 'API threshold',
+    })
+    assert act['ok'] is True
+    assert b.permission_mode == 'api'
+    assert b.allow_exec is False
+    assert act['recorded'] is True
+    assert len(act['diff']['layers_added']) == 1
+
+    # Full exec still requires exec permission
+    b._confirm_exec = lambda _c, _code: False
+    with pytest.raises(PermissionError):
+        b.handle('exec', {'code': 'print("nope")'})
+
+    # Pausing blocks mutating actions even in 'api' mode
+    tiki_app.set_agent_paused(True)
+    with pytest.raises(PermissionError, match='paused'):
+        b.handle('action', {'method': 'filter', 'params': {'key': 'gaussian', 'sigma': 1.0}})
+    tiki_app.set_agent_paused(False)
+
+
+def test_checkpoint_compare_macro_verify_ask_user_and_activity_ui(tiki_app):
+    _open_sample_image(tiki_app)
+    b = tiki_app.start_agent_bridge(
+        name=f'tiki-test-{uuid.uuid4().hex[:8]}',
+        permission_mode='exec',
+    )
+
+    # Save baseline checkpoint
+    cp = b.handle('checkpoint', {'action': 'save', 'name': 'raw'})
+    assert cp['saved'] is True
+    assert cp['layers'] == ['cells.tif']
+
+    # Create two slightly different label segmentations and compare them
+    b.handle('exec', {'code': 'tiki.threshold(200, 2000, split=True)', 'record': False})
+    b.handle('exec', {'code': 'tiki.threshold(600, 2000, split=True)', 'record': False})
+    layers = [ly.name for ly in tiki_app.windows.active.layers]
+    lbl_layers = [n for n in layers if 'labels' in n]
+    assert len(lbl_layers) == 2
+
+    cmp_res = b.handle('compare', {'layer_a': lbl_layers[0], 'layer_b': lbl_layers[1]})
+    assert cmp_res['kind'] == 'labels'
+    assert cmp_res['stats_a']['num_labels'] == 2
+    assert cmp_res['stats_b']['num_labels'] == 1
+    assert 0.0 < cmp_res['foreground_iou'] < 1.0
+    assert 0.0 < cmp_res['foreground_dice'] < 1.0
+
+    # Restore baseline checkpoint
+    restored = b.handle('checkpoint', {'action': 'restore', 'name': 'raw'})
+    assert restored['restored'] is True
+    assert [ly.name for ly in tiki_app.windows.active.layers] == ['cells.tif']
+
+    # Macro verify: catches unknown tiki attr & syntax error, passes clean script in fresh namespace
+    bad_syntax = b.handle('macro', {'action': 'verify', 'code': 'def broken(:'})
+    assert bad_syntax['valid'] is False and bad_syntax['syntax_ok'] is False
+
+    bad_attr = b.handle('macro', {'action': 'verify', 'code': 'tiki.nonexistent_method()'})
+    assert bad_attr['valid'] is False
+    assert 'nonexistent_method' in bad_attr['unknown_tiki_attrs']
+
+    good = b.handle('macro', {'action': 'verify', 'code': 'tiki.threshold(200, 2000)\n', 'run': True})
+    assert good['valid'] is True and good['ran'] is True and good['ok'] is True
+
+    # Interactive ask_user handoff
+    b._ask_user = lambda client, msg, choices: choices[0] if choices else 'done'
+    ans = b.handle('ask_user', {'message': 'Pick method', 'choices': ['Otsu', 'Watershed']})
+    assert ans['response'] == 'Otsu'
+
+    # Activity log & Activity UI window (including command/code detail inspector)
+    act_log = b.handle('activity', {'action': 'get'})
+    assert act_log['count'] >= 5
+    exec_entries = [e for e in act_log['entries'] if e['method'] == 'exec']
+    assert exec_entries and 'tiki.threshold(' in exec_entries[0]['detail']
+
+    win = tiki_app.show_agent_activity()
+    assert win.table.rowCount() >= 5
+    exec_row = next(i for i, e in enumerate(win._entries) if e['method'] == 'exec')
+    win.table.selectRow(exec_row)
+    assert 'tiki.threshold(' in win.detail_view.toPlainText()
+    win.close()
+
+
+def test_mcp_resources_prompts_and_new_tools(tiki_app, qtbot):
+    _open_sample_image(tiki_app)
+    tiki_app.results.add_row({'Label': 'cells.tif', 'Area': 256.0})
+    sock = f'tiki-test-{uuid.uuid4().hex[:8]}'
+    tiki_app.start_agent_bridge(name=sock)
+
+    def _run_in_thread(fn):
+        box: dict = {}
+
+        def worker():
+            try:
+                box['result'] = fn()
+            except BaseException as exc:
+                box['error'] = exc
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        qtbot.waitUntil(lambda: not t.is_alive(), timeout=5000)
+        if 'error' in box:
+            raise box['error']
+        return box['result']
+
+    # Capabilities advertise tools, resources, prompts
+    init = mcp_server.handle_jsonrpc_message({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}})
+    caps = init['result']['capabilities']
+    assert 'tools' in caps and 'resources' in caps and 'prompts' in caps
+
+    # tools/list includes all new tools
+    tools = {t['name'] for t in mcp_server.handle_jsonrpc_message({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})['result']['tools']}
+    assert {'tiki_view', 'tiki_action', 'tiki_checkpoint', 'tiki_compare', 'tiki_ask_user'} <= tools
+
+    # resources/list & resources/read
+    rlist = mcp_server.handle_jsonrpc_message({'jsonrpc': '2.0', 'id': 3, 'method': 'resources/list'})['result']['resources']
+    uris = {r['uri'] for r in rlist}
+    assert {'tiki://state', 'tiki://macro', 'tiki://results.csv', 'tiki://api'} <= uris
+
+    csv_resp = _run_in_thread(
+        lambda: mcp_server.handle_jsonrpc_message(
+            {'jsonrpc': '2.0', 'id': 4, 'method': 'resources/read', 'params': {'uri': 'tiki://results.csv'}},
+            socket_name=sock,
+        )
+    )
+    csv_text = csv_resp['result']['contents'][0]['text']
+    assert 'Label,Area' in csv_text and '256.0' in csv_text
+
+    api_resp = _run_in_thread(
+        lambda: mcp_server.handle_jsonrpc_message(
+            {'jsonrpc': '2.0', 'id': 5, 'method': 'resources/read', 'params': {'uri': 'tiki://api'}},
+            socket_name=sock,
+        )
+    )
+    assert 'tiki.filter(' in api_resp['result']['contents'][0]['text']
+
+    # prompts/list & prompts/get
+    plist = mcp_server.handle_jsonrpc_message({'jsonrpc': '2.0', 'id': 6, 'method': 'prompts/list'})['result']['prompts']
+    pnames = {p['name'] for p in plist}
+    assert 'segment_and_measure' in pnames
+    pget = mcp_server.handle_jsonrpc_message(
+        {'jsonrpc': '2.0', 'id': 7, 'method': 'prompts/get', 'params': {'name': 'segment_and_measure', 'arguments': {'target': 'nuclei'}}}
+    )
+    assert 'nuclei' in pget['result']['messages'][0]['content']['text']

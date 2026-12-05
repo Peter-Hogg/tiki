@@ -42,7 +42,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--no-splash', action='store_true', help='skip the startup splash screen')
     parser.add_argument('--agent-bridge', action='store_true',
                         help='enable the local Agent Bridge for MCP / external AI agents')
+    parser.add_argument('--headless', action='store_true',
+                        help='run offscreen without showing GUI windows (useful with --agent-bridge)')
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.headless:
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        args.no_splash = True
 
     if args.install_desktop or args.uninstall_desktop:
         from . import desktop
@@ -101,7 +107,8 @@ def main(argv: list[str] | None = None) -> int:
         tiki._instance_server = instance.listen(tiki)
     if args.agent_bridge:
         tiki.start_agent_bridge()
-    tiki.show()
+    if not args.headless:
+        tiki.show()
     if splash_mod is not None:
         splash_mod.finish_splash(splash, app, tiki)
     if args.files:

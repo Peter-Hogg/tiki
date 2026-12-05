@@ -102,8 +102,10 @@ class Tiki(QMainWindow):
         self.recorder_window = None
         self.sync_window = None
         self.agent_bridge = None
+        self.agent_activity_window = None
         self._agent_bridge_action = None
         self._agent_exec_action = None
+        self._agent_mode_actions: dict[str, QAction] = {}
         self._angle_points: list[tuple[float, float]] = []
         self.traces: list = []  # open TracesWindows (exported by Send to Notebook)
         self._last_roi: tuple[np.ndarray, str] | None = None
@@ -149,6 +151,8 @@ class Tiki(QMainWindow):
         self.agent_indicator.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.agent_indicator.setAutoRaise(True)
         self.agent_indicator.setCursor(Qt.PointingHandCursor)
+        self.agent_indicator.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.agent_indicator.customContextMenuRequested.connect(self._show_agent_indicator_menu)
         self.agent_indicator.clicked.connect(lambda: self._run('Agent Bridge', self.toggle_agent_bridge))
         self._update_agent_indicator()
         row.addWidget(self.agent_indicator)
@@ -370,6 +374,23 @@ class Tiki(QMainWindow):
         self._agent_exec_action = exec_act
         self._actions['Plugins>Allow Agent Python Execution'] = exec_act
         self._action_slots['Plugins>Allow Agent Python Execution'] = ('Allow Agent Python Execution', self.set_agent_exec_allowed)
+
+        perm_menu = m.addMenu('Agent Permissions')
+        perm_group = QActionGroup(self)
+        perm_group.setExclusive(True)
+        for mode_key, mode_label in (
+            ('readonly', 'Read-Only (inspect & view)'),
+            ('api', 'TIKI API Only (no arbitrary Python)'),
+            ('exec', 'Full Python Execution'),
+        ):
+            act = QAction(mode_label, self, checkable=True)
+            if mode_key == 'readonly':
+                act.setChecked(True)
+            act.triggered.connect(lambda _=False, mk=mode_key: self._run('Agent Permissions', lambda: self.set_agent_permission_mode(mk)))
+            perm_group.addAction(act)
+            perm_menu.addAction(act)
+            self._agent_mode_actions[mode_key] = act
+        self._add(m, 'Agent Activity Log…', self.show_agent_activity)
         m.addSeparator()
         macros = m.addMenu('Macros')
         self.macros_menu = macros
@@ -2341,26 +2362,43 @@ class Tiki(QMainWindow):
         p.end()
         return QIcon(pm)
 
+    def _agent_mode_label(self, b) -> str:
+        if b is None:
+            return 'Read-only'
+        if b.paused:
+            return 'Paused'
+        return {
+            'readonly': 'Read-only (asks before edits)',
+            'api': 'TIKI API only (no arbitrary Python)',
+            'exec': 'Full Python execution',
+        }.get(b.permission_mode, b.permission_mode)
+
     def _update_agent_indicator(self) -> None:
         btn = getattr(self, 'agent_indicator', None)
         if btn is None:
             return
         b = self.agent_bridge
+        mode = self._agent_mode_label(b)
         if b is not None and b.is_connected:
             client = b.connected_client or 'Connected'
             label = client if len(client) <= 16 else client[:15] + '…'
-            mode = 'Python execution enabled' if b.allow_exec else 'Read-only (asks before exec)'
-            btn.setIcon(self._agent_dot_icon('#22c55e', '#15803d'))
-            btn.setText(f' {label}')
+            if b.paused:
+                btn.setIcon(self._agent_dot_icon('#eab308', '#a16207'))
+                btn.setText(f' {label} (paused)')
+            else:
+                btn.setIcon(self._agent_dot_icon('#22c55e', '#15803d'))
+                btn.setText(f' {label}')
             btn.setStyleSheet(
                 'QToolButton { color: #15803d; font-weight: 600; font-size: 11px; '
                 'padding: 2px 7px; border-radius: 10px; background: #ecfdf5; border: 1px solid #bbf7d0; }'
                 'QToolButton:hover { background: #dcfce7; }'
             )
-            btn.setToolTip(f'Agent connected: {client}\nMode: {mode}\nSocket: {b.socket_name}\nClick to stop Agent Bridge')
+            btn.setToolTip(
+                f'Agent connected: {client}\nMode: {mode}\nSocket: {b.socket_name}\n'
+                'Click to stop Agent Bridge; right-click for Activity Log & Permissions'
+            )
             btn.setProperty('agentState', 'connected')
         elif b is not None and b.is_running:
-            mode = 'Python execution enabled' if b.allow_exec else 'Read-only (asks before exec)'
             btn.setIcon(self._agent_dot_icon('#f97316', '#c2410c'))
             btn.setText(' Agent')
             btn.setStyleSheet(
@@ -2368,7 +2406,10 @@ class Tiki(QMainWindow):
                 'padding: 2px 7px; border-radius: 10px; background: #fff7ed; border: 1px solid #fed7aa; }'
                 'QToolButton:hover { background: #ffedd5; }'
             )
-            btn.setToolTip(f'Agent Bridge ON ({mode})\nSocket: {b.socket_name}\nWaiting for agent… Click to stop')
+            btn.setToolTip(
+                f'Agent Bridge ON ({mode})\nSocket: {b.socket_name}\n'
+                'Waiting for agent… Click to stop; right-click for Activity Log & Permissions'
+            )
             btn.setProperty('agentState', 'ready')
         else:
             btn.setIcon(self._agent_dot_icon('#e5e7eb', '#9ca3af'))
@@ -2385,6 +2426,60 @@ class Tiki(QMainWindow):
             self._agent_exec_action.blockSignals(True)
             self._agent_exec_action.setChecked(checked)
             self._agent_exec_action.blockSignals(False)
+        cur_mode = b.permission_mode if b is not None else 'readonly'
+        for mk, act in self._agent_mode_actions.items():
+            act.blockSignals(True)
+            act.setChecked(mk == cur_mode)
+            act.blockSignals(False)
+        if self.agent_activity_window is not None:
+            self.agent_activity_window.sync_controls()
+
+    def _show_agent_indicator_menu(self, pos) -> None:
+        from qtpy.QtWidgets import QMenu
+
+        menu = QMenu(self)
+        menu.addAction('Agent Activity Log…', self.show_agent_activity)
+        menu.addSeparator()
+        b = self.agent_bridge
+        if b is not None and b.is_running:
+            pause_label = 'Resume Agent' if b.paused else 'Pause Agent'
+            menu.addAction(pause_label, lambda: self.set_agent_paused(not b.paused))
+            perm = menu.addMenu('Permissions')
+            for mk, act in self._agent_mode_actions.items():
+                perm.addAction(act)
+            menu.addSeparator()
+            menu.addAction('Stop Agent Bridge', self.stop_agent_bridge)
+        else:
+            menu.addAction('Start Agent Bridge', self.start_agent_bridge)
+        menu.exec_(self.agent_indicator.mapToGlobal(pos))
+
+    def show_agent_activity(self):
+        from .agent_ui import AgentActivityWindow
+
+        if self.agent_activity_window is None:
+            self.agent_activity_window = AgentActivityWindow(self)
+        self.agent_activity_window.sync_controls()
+        self.agent_activity_window.reload()
+        self.agent_activity_window.show()
+        self.agent_activity_window.raise_()
+        return self.agent_activity_window
+
+    def _on_agent_activity(self, entry: dict) -> None:
+        if self.agent_activity_window is not None:
+            self.agent_activity_window.append_entry(entry)
+
+    def _confirm_agent_api(self, client: str, call: str) -> bool:
+        """Prompt the user once before allowing TIKI API actions (tiki_action) without arbitrary Python."""
+        ans = QMessageBox.question(
+            self,
+            'Allow Agent TIKI API Actions?',
+            f'Agent "{client}" is requesting to run a TIKI API action:\n\n'
+            f'  {call}\n\n'
+            'Allow TIKI API actions (no arbitrary Python execution) for this session?',
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return ans == QMessageBox.Yes
 
     def _confirm_agent_exec(self, client: str, code: str) -> bool:
         """Prompt the user once before allowing an agent to run Python via tiki_exec."""
@@ -2404,6 +2499,44 @@ class Tiki(QMainWindow):
         )
         return ans == QMessageBox.Yes
 
+    def _ask_user_from_agent(self, client: str, message: str, choices: list[str] | None) -> str:
+        """Show an interactive handoff dialog from a connected agent."""
+        from qtpy.QtWidgets import QInputDialog
+
+        if choices:
+            item, ok = QInputDialog.getItem(
+                self,
+                f'Agent Request ({client})',
+                message,
+                choices,
+                0,
+                False,
+            )
+            return str(item) if ok else ''
+        text, ok = QInputDialog.getText(
+            self,
+            f'Agent Request ({client})',
+            message,
+        )
+        return str(text) if ok else ''
+
+    def set_agent_permission_mode(self, mode: str) -> str:
+        if self.agent_bridge is None:
+            self.start_agent_bridge(permission_mode=mode)
+            return mode
+        self.agent_bridge.permission_mode = mode
+        self._update_agent_indicator()
+        self.status(f'Agent permissions: {self._agent_mode_label(self.agent_bridge)}')
+        return mode
+
+    def set_agent_paused(self, paused: bool) -> bool:
+        if self.agent_bridge is None:
+            return False
+        self.agent_bridge.paused = bool(paused)
+        self._update_agent_indicator()
+        self.status('Agent Bridge paused' if paused else 'Agent Bridge resumed')
+        return self.agent_bridge.paused
+
     def set_agent_exec_allowed(self, allowed: bool | None = None) -> bool:
         if self.agent_bridge is None:
             want = True if allowed is None else bool(allowed)
@@ -2416,7 +2549,13 @@ class Tiki(QMainWindow):
         self.status('Agent Python execution enabled' if want else 'Agent Bridge set to read-only mode')
         return want
 
-    def start_agent_bridge(self, name: str | None = None, *, allow_exec: bool = False):
+    def start_agent_bridge(
+        self,
+        name: str | None = None,
+        *,
+        allow_exec: bool = False,
+        permission_mode: str | None = None,
+    ):
         from .bridge import AgentBridge
 
         if self.agent_bridge is None or (name and self.agent_bridge.socket_name != name):
@@ -2427,10 +2566,16 @@ class Tiki(QMainWindow):
                 name=name,
                 on_status_change=self._update_agent_indicator,
                 allow_exec=allow_exec,
+                permission_mode=permission_mode,
                 confirm_exec=self._confirm_agent_exec,
+                confirm_api=self._confirm_agent_api,
+                ask_user=self._ask_user_from_agent,
+                on_activity=self._on_agent_activity,
             )
         else:
-            if allow_exec:
+            if permission_mode is not None:
+                self.agent_bridge.permission_mode = permission_mode
+            elif allow_exec:
                 self.agent_bridge.allow_exec = True
         sock = self.agent_bridge.start()
         if self._agent_bridge_action is not None:
@@ -2794,7 +2939,8 @@ class Tiki(QMainWindow):
         self.windows.close_all()
         self.results.close()
         for w in (self.contrast_window, self.threshold_window, self.roi_manager, self.console_window,
-                  self.recorder_window, self.sync_window, getattr(self, 'channels_window', None),
+                  self.recorder_window, self.sync_window, self.agent_activity_window,
+                  getattr(self, 'channels_window', None),
                   getattr(self, 'sam_window', None),
                   getattr(self, 'log_window', None), getattr(self.results, '_summary_win', None)):
             if w is not None:

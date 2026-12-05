@@ -8,8 +8,11 @@ live in napari, and record clean steps into the Macro Recorder.
 
 from __future__ import annotations
 
+import ast
 import base64
+import copy
 import hmac
+import inspect
 import io
 import json
 import os
@@ -24,6 +27,32 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+
+PERMISSION_MODES = ('readonly', 'api', 'exec')
+
+SAFE_API_METHODS: tuple[str, ...] = (
+    'filter',
+    'threshold',
+    'z_project',
+    'analyze_particles',
+    'find_maxima',
+    'edge_detection',
+    'morphology_labels',
+    'voronoi',
+    'math',
+    'resize',
+    'convolve',
+    'set_lut',
+    'set_scale',
+    'add_roi',
+    'rois_from_labels',
+    'measure',
+    'measure_rows',
+    'open',
+    'save_tiff',
+    'run',
+)
 
 
 class BridgeError(RuntimeError):
@@ -188,6 +217,189 @@ def _capture_viewer_array(viewer) -> np.ndarray:
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
+def _extract_2d_plane(data: Any, step: tuple[int, ...], *, is_rgb: bool = False) -> np.ndarray:
+    """Slice a 2D (or 2D+RGB) plane from an N-D array at ``step``."""
+    ndim = len(data.shape) - (1 if is_rgb else 0)
+    if ndim <= 2:
+        return np.asarray(data)
+    offset = len(step) - ndim
+    idx = tuple(
+        int(np.clip(step[offset + d] if 0 <= offset + d < len(step) else 0, 0, data.shape[d] - 1))
+        for d in range(ndim - 2)
+    )
+    return np.asarray(data[idx])
+
+
+def _compute_image_stats(layer, viewer) -> dict[str, Any] | None:
+    """Fast intensity summary on the active 2D plane of an Image layer."""
+    data = getattr(layer, 'data', None)
+    if data is None or not hasattr(data, 'shape') or data.size == 0:
+        return None
+    try:
+        step = tuple(int(s) for s in viewer.dims.current_step)
+        plane = _extract_2d_plane(data, step, is_rgb=bool(getattr(layer, 'rgb', False)))
+        arr = np.asarray(plane, dtype=np.float64)
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            return None
+        p1, p5, p50, p95, p99 = np.percentile(finite, [1, 5, 50, 95, 99])
+        stats: dict[str, Any] = {
+            'scope': 'plane' if len(data.shape) > (3 if getattr(layer, 'rgb', False) else 2) else 'full',
+            'min': float(np.min(finite)),
+            'max': float(np.max(finite)),
+            'mean': float(np.mean(finite)),
+            'std': float(np.std(finite)),
+            'p1': float(p1),
+            'p5': float(p5),
+            'p50': float(p50),
+            'p95': float(p95),
+            'p99': float(p99),
+            'nonzero_frac': float(np.count_nonzero(finite) / finite.size),
+        }
+        orig_dtype = getattr(plane, 'dtype', None)
+        if orig_dtype is not None and np.issubdtype(orig_dtype, np.integer):
+            dtype_max = float(np.iinfo(orig_dtype).max)
+            stats['saturated_frac'] = float(np.count_nonzero(finite >= dtype_max) / finite.size)
+        return stats
+    except Exception:
+        return None
+
+
+def _introspect_macro_api() -> str:
+    """Dynamically build an up-to-date reference of MacroAPI methods and tiki.ops functions."""
+    from . import macros, ops
+
+    lines = ['MacroAPI (`tiki` object in macros and tiki_exec):']
+    for name, member in inspect.getmembers(macros.MacroAPI, predicate=inspect.isfunction):
+        if name.startswith('_'):
+            continue
+        try:
+            sig = str(inspect.signature(member))
+            # Strip leading 'self, ' or 'self'
+            sig = re.sub(r'^\(self,\s*', '(', sig)
+            sig = re.sub(r'^\(self\)$', '()', sig)
+        except Exception:
+            sig = '(...)'
+        doc = (inspect.getdoc(member) or '').splitlines()
+        summary = doc[0] if doc else ''
+        lines.append(f'  tiki.{name}{sig}' + (f'  — {summary}' if summary else ''))
+
+    ops_funcs = [
+        name for name, obj in inspect.getmembers(ops, predicate=inspect.isfunction)
+        if not name.startswith('_') and getattr(obj, '__module__', '') == ops.__name__
+    ]
+    if ops_funcs:
+        lines.append('')
+        lines.append('tiki.ops functions: ' + ', '.join(sorted(ops_funcs)))
+    return '\n'.join(lines)
+
+
+def _render_contours_rgb(viewer) -> np.ndarray:
+    """Render raw image plane with crisp 1px colored contours for visible Labels layers."""
+    from napari.layers import Labels
+
+    from . import publish
+    from . import roi as roi_mod
+
+    rgb = np.asarray(publish.render_plane_rgb(viewer), dtype=np.uint8).copy()
+    step = tuple(int(s) for s in viewer.dims.current_step)
+    h, w = rgb.shape[:2]
+    for ly in viewer.layers:
+        if not isinstance(ly, Labels) or not ly.visible or ly.name in roi_mod.PREVIEW_NAMES:
+            continue
+        plane = _extract_2d_plane(ly.data, step)
+        if plane.shape[:2] != (h, w):
+            continue
+        # 4-connected boundary pixels where a non-zero label differs from any neighbor
+        edge = np.zeros((h, w), dtype=bool)
+        if h > 1:
+            diff_y = plane[1:, :] != plane[:-1, :]
+            edge[1:, :] |= diff_y & (plane[1:, :] > 0)
+            edge[:-1, :] |= diff_y & (plane[:-1, :] > 0)
+        if w > 1:
+            diff_x = plane[:, 1:] != plane[:, :-1]
+            edge[:, 1:] |= diff_x & (plane[:, 1:] > 0)
+            edge[:, :-1] |= diff_x & (plane[:, :-1] > 0)
+        # Also mark image border pixels that are inside a label
+        edge[0, :] |= plane[0, :] > 0
+        edge[-1, :] |= plane[-1, :] > 0
+        edge[:, 0] |= plane[:, 0] > 0
+        edge[:, -1] |= plane[:, -1] > 0
+        if not np.any(edge):
+            continue
+        ids = plane[edge].astype(np.int64)
+        rgb[edge, 0] = (((ids * 67 + 120) % 155) + 100).astype(np.uint8)
+        rgb[edge, 1] = (((ids * 131 + 180) % 155) + 100).astype(np.uint8)
+        rgb[edge, 2] = (((ids * 197 + 60) % 155) + 100).astype(np.uint8)
+    return rgb
+
+
+def _render_side_by_side_rgb(viewer) -> np.ndarray:
+    """Render raw image on the left and label contours overlay on the right."""
+    from . import publish
+
+    raw = np.asarray(publish.render_plane_rgb(viewer), dtype=np.uint8)
+    overlay = _render_contours_rgb(viewer)
+    h = raw.shape[0]
+    divider = np.full((h, 2, 3), 255, dtype=np.uint8)
+    return np.concatenate([raw, divider, overlay], axis=1)
+
+
+def _render_montage_rgb(viewer, n_slices: int = 6) -> np.ndarray:
+    """Render up to ``n_slices`` evenly spaced slices along the stack axis as a grid."""
+    from . import publish
+
+    n_slices = max(1, min(int(n_slices or 6), 16))
+    orig_step = tuple(int(s) for s in viewer.dims.current_step)
+    nsteps = tuple(int(s) for s in viewer.dims.nsteps)
+    # Pick first non-spatial axis with >1 steps
+    stack_axis = None
+    for d in range(max(0, len(nsteps) - 2)):
+        if nsteps[d] > 1:
+            stack_axis = d
+            break
+    if stack_axis is None:
+        return _render_contours_rgb(viewer)
+
+    total = nsteps[stack_axis]
+    count = min(n_slices, total)
+    indices = sorted({int(round(i)) for i in np.linspace(0, total - 1, count)})
+    tiles: list[np.ndarray] = []
+    try:
+        for idx in indices:
+            viewer.dims.set_current_step(stack_axis, idx)
+            tiles.append(_render_contours_rgb(viewer))
+    finally:
+        viewer.dims.set_current_step(stack_axis, orig_step[stack_axis])
+
+    if not tiles:
+        return np.asarray(publish.render_plane_rgb(viewer), dtype=np.uint8)
+    th, tw = tiles[0].shape[:2]
+    cols = int(np.ceil(np.sqrt(len(tiles))))
+    rows = int(np.ceil(len(tiles) / cols))
+    pad = 2
+    grid = np.full((rows * th + (rows - 1) * pad, cols * tw + (cols - 1) * pad, 3), 30, dtype=np.uint8)
+    for i, tile in enumerate(tiles):
+        r, c = divmod(i, cols)
+        y0 = r * (th + pad)
+        x0 = c * (tw + pad)
+        grid[y0 : y0 + th, x0 : x0 + tw] = tile[:th, :tw, :3]
+    return grid
+
+
+def _crop_rgb(arr: np.ndarray, bbox: list[int] | tuple[int, int, int, int]) -> np.ndarray:
+    """Crop an HxWxC array to ``[y0, x0, y1, x1]`` with bounds clamping."""
+    if len(bbox) != 4:
+        raise ValueError('bbox must be a 4-element list [y0, x0, y1, x1]')
+    h, w = arr.shape[:2]
+    y0, x0, y1, x1 = (int(v) for v in bbox)
+    y0 = max(0, min(y0, h - 1))
+    x0 = max(0, min(x0, w - 1))
+    y1 = max(y0 + 1, min(y1, h))
+    x1 = max(x0 + 1, min(x1, w))
+    return arr[y0:y1, x0:x1]
+
+
 # ------------------------------------------------------------------ server
 
 
@@ -203,13 +415,29 @@ class AgentBridge:
         on_status_change=None,
         *,
         allow_exec: bool = False,
+        permission_mode: str | None = None,
         confirm_exec=None,
+        confirm_api=None,
+        ask_user=None,
+        on_activity=None,
     ):
         self.app = app
         self.socket_name = name or bridge_socket_name()
         self._on_status_change = on_status_change
-        self.allow_exec = bool(allow_exec)
+        if permission_mode is not None:
+            if permission_mode not in PERMISSION_MODES:
+                raise ValueError(f'permission_mode must be one of {PERMISSION_MODES}')
+            self._permission_mode = permission_mode
+        else:
+            self._permission_mode = 'exec' if allow_exec else 'readonly'
         self._confirm_exec = confirm_exec
+        self._confirm_api = confirm_api
+        self._ask_user = ask_user
+        self._on_activity = on_activity
+        self.paused = False
+        self._activity: deque[dict[str, Any]] = deque(maxlen=200)
+        self._activity_seq = 0
+        self._checkpoints: dict[str, dict[str, Any]] = {}
         self._server = None
         self._active_conns: set = set()
         self._pending: deque[tuple[Any, bytes]] = deque()
@@ -220,6 +448,29 @@ class AgentBridge:
         self._idle_timer = None
         self.token: str | None = None
         self._token_file: Path | None = None
+
+    @property
+    def permission_mode(self) -> str:
+        return self._permission_mode
+
+    @permission_mode.setter
+    def permission_mode(self, mode: str) -> None:
+        if mode not in PERMISSION_MODES:
+            raise ValueError(f'permission_mode must be one of {PERMISSION_MODES}')
+        self._permission_mode = mode
+        self._notify_status()
+
+    @property
+    def allow_exec(self) -> bool:
+        return self._permission_mode == 'exec'
+
+    @allow_exec.setter
+    def allow_exec(self, value: bool) -> None:
+        self._permission_mode = 'exec' if value else 'readonly'
+
+    @property
+    def activity_log(self) -> list[dict[str, Any]]:
+        return list(self._activity)
 
     @property
     def is_running(self) -> bool:
@@ -406,6 +657,153 @@ class AgentBridge:
         except Exception as exc:
             return {'id': req_id, 'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
 
+    # -- permissions, state diff & activity logging ---------------------------
+
+    def _require_not_paused(self, action_desc: str) -> None:
+        if self.paused:
+            raise PermissionError(
+                f'Agent Bridge is paused by the user in TIKI; cannot run {action_desc}. '
+                'Resume the agent in Plugins > Agent Activity Log.'
+            )
+
+    def _require_permission(self, level: str, preview: str) -> None:
+        self._require_not_paused(preview)
+        rank = {'readonly': 0, 'api': 1, 'exec': 2}
+        if rank[self._permission_mode] >= rank[level]:
+            return
+        if level == 'api':
+            approved = False
+            if self._confirm_api is not None:
+                approved = bool(self._confirm_api(self.connected_client or 'Agent', preview))
+            elif self._confirm_exec is not None:
+                approved = bool(self._confirm_exec(self.connected_client or 'Agent', preview))
+            if not approved:
+                raise PermissionError(
+                    'TIKI API actions (tiki_action) require "TIKI API Only" or "Full Python" permission mode. '
+                    'Enable it under Plugins > Agent Permissions in TIKI (or approve the prompt).'
+                )
+            self._permission_mode = 'api'
+            self._notify_status()
+            return
+        if level == 'exec':
+            approved = False
+            if self._confirm_exec is not None:
+                approved = bool(self._confirm_exec(self.connected_client or 'Agent', preview))
+            if not approved:
+                raise PermissionError(
+                    'Python execution (tiki_exec) is disabled in read-only mode. '
+                    'Enable Plugins > Allow Agent Python Execution in TIKI (or approve the prompt).'
+                )
+            self._permission_mode = 'exec'
+            self._notify_status()
+
+    def _capture_state_marker(self) -> dict[str, Any]:
+        from . import roi as roi_mod
+
+        wins = [v.title for v in self.app.windows.viewers]
+        active = self.app.windows.active
+        layers = (
+            [ly.name for ly in active.layers if ly.name not in roi_mod.PREVIEW_NAMES]
+            if active is not None
+            else []
+        )
+        rois = len(self.app.roi_manager.rois) if self.app.roi_manager is not None else 0
+        rows = len(self.app.results.rows)
+        return {'windows': wins, 'layers': layers, 'rois': rois, 'results_rows': rows}
+
+    def _diff_state_markers(self, before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+        return {
+            'windows_added': [w for w in after['windows'] if w not in before['windows']],
+            'windows_removed': [w for w in before['windows'] if w not in after['windows']],
+            'layers_added': [l for l in after['layers'] if l not in before['layers']],
+            'layers_removed': [l for l in before['layers'] if l not in after['layers']],
+            'rois_delta': after['rois'] - before['rois'],
+            'results_rows_delta': after['results_rows'] - before['results_rows'],
+        }
+
+    def _summarize_call(self, method: str, params: dict[str, Any]) -> str:
+        if method == 'exec':
+            if params.get('comment'):
+                return str(params['comment'])
+            first = str(params.get('code', '')).strip().splitlines()[0] if params.get('code') else ''
+            return first[:72] + ('…' if len(first) > 72 else '')
+        if method == 'action':
+            m = params.get('method', '')
+            kw = params.get('params') or {}
+            args_str = ', '.join(f'{k}={v!r}' for k, v in list(kw.items())[:4])
+            return f'tiki.{m}({args_str})'
+        if method == 'view':
+            keys = [k for k in params if params[k] is not None]
+            return 'view(' + ', '.join(keys) + ')'
+        if method == 'snapshot':
+            mode = params.get('mode', 'canvas')
+            return f'snapshot({mode})'
+        if method == 'macro':
+            return f'macro({params.get("action", "get")})'
+        if method == 'checkpoint':
+            return f'checkpoint({params.get("action", "list")}, {params.get("name", "")})'
+        if method == 'compare':
+            return f'compare({params.get("layer_a")!r}, {params.get("layer_b")!r})'
+        if method == 'ask_user':
+            msg = str(params.get('message', ''))
+            return f'ask_user: {msg[:60]}'
+        return method
+
+    def _format_call_detail(self, method: str, params: dict[str, Any]) -> str:
+        if method == 'exec':
+            code = str(params.get('code', '')).rstrip()
+            comment = params.get('comment')
+            return f'# {comment}\n{code}' if comment else code
+        if method == 'action':
+            m = params.get('method', '')
+            kw = params.get('params') or {}
+            args_repr = ', '.join(f'{k}={v!r}' for k, v in kw.items())
+            call = f'tiki.{m}({args_repr})'
+            comment = params.get('comment')
+            return f'# {comment}\n{call}' if comment else call
+        if method == 'macro' and params.get('code'):
+            return f"# macro({params.get('action', 'get')})\n{str(params['code']).rstrip()}"
+        if not params:
+            return f'{method}()'
+        try:
+            return f'{method}({json.dumps(_json_safe(params), indent=2)})'
+        except Exception:
+            return f'{method}({params!r})'
+
+    def _log_activity(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        ok: bool,
+        duration_ms: float,
+        error: str | None = None,
+        diff: dict[str, Any] | None = None,
+        output: str | None = None,
+    ) -> None:
+        if method in ('ping', 'activity'):
+            return
+        self._activity_seq += 1
+        entry = {
+            'id': self._activity_seq,
+            'timestamp': time.strftime('%H:%M:%S'),
+            'client': self.connected_client or 'Agent',
+            'method': method,
+            'summary': self._summarize_call(method, params),
+            'detail': self._format_call_detail(method, params),
+            'output': (output or '').strip() or None,
+            'ok': ok,
+            'error': error,
+            'duration_ms': round(duration_ms, 1),
+            'diff': diff,
+        }
+        self._activity.append(entry)
+        if self._on_activity is not None:
+            try:
+                self._on_activity(entry)
+            except Exception:
+                pass
+
     # -- RPC handlers (called on Qt main thread) ------------------------------
 
     def handle(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -415,15 +813,41 @@ class AgentBridge:
             'ping': self._handle_ping,
             'state': self._handle_state,
             'snapshot': self._handle_snapshot,
+            'view': self._handle_view,
+            'action': self._handle_action,
             'exec': self._handle_exec,
             'macro': self._handle_macro,
             'results': self._handle_results,
             'undo': self._handle_undo,
+            'checkpoint': self._handle_checkpoint,
+            'compare': self._handle_compare,
+            'ask_user': self._handle_ask_user,
+            'activity': self._handle_activity,
         }
         fn = handlers.get(method)
         if fn is None:
             raise ValueError(f'unknown method {method!r}; available: {sorted(handlers)}')
-        return fn(**params)
+        t0 = time.monotonic()
+        try:
+            result = fn(**params)
+        except Exception as exc:
+            self._log_activity(
+                method,
+                params,
+                ok=False,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                error=f'{type(exc).__name__}: {exc}',
+            )
+            raise
+        self._log_activity(
+            method,
+            params,
+            ok=bool(result.get('ok', True)) if isinstance(result, dict) else True,
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+            diff=result.get('diff') if isinstance(result, dict) else None,
+            output=result.get('output') if isinstance(result, dict) else None,
+        )
+        return result
 
     def _handle_ping(self) -> dict[str, Any]:
         from . import updates
@@ -433,12 +857,14 @@ class AgentBridge:
             'version': updates.current_version(),
             'pid': os.getpid(),
             'socket': self.socket_name,
+            'permission_mode': self._permission_mode,
             'allow_exec': self.allow_exec,
+            'paused': self.paused,
             'active_window': active.title if active is not None else None,
             'windows': [v.title for v in self.app.windows.viewers],
         }
 
-    def _layer_info(self, layer) -> dict[str, Any]:
+    def _layer_info(self, layer, viewer=None, *, include_stats: bool = True) -> dict[str, Any]:
         from napari.layers import Image, Labels, Points, Shapes
 
         from . import axes as axes_mod
@@ -467,6 +893,10 @@ class AgentBridge:
             src = (layer.metadata or {}).get('source')
             if src:
                 info['source'] = str(src)
+            if include_stats and viewer is not None:
+                stats = _compute_image_stats(layer, viewer)
+                if stats is not None:
+                    info['stats'] = stats
         elif isinstance(layer, Labels):
             if hasattr(data, 'size') and data.size <= 4_000_000:
                 uniq = np.unique(np.asarray(data))
@@ -477,15 +907,18 @@ class AgentBridge:
             info['count'] = len(data) if data is not None else 0
         return info
 
-    def _handle_state(self, include_commands: bool = False) -> dict[str, Any]:
-        from . import macros
+    def _handle_state(
+        self,
+        include_commands: bool = False,
+        include_stats: bool = True,
+    ) -> dict[str, Any]:
         from . import roi as roi_mod
 
         active = self.app.windows.active
         windows = []
         for viewer in self.app.windows.viewers:
             layers = [
-                self._layer_info(ly)
+                self._layer_info(ly, viewer=viewer, include_stats=include_stats)
                 for ly in viewer.layers
                 if ly.name not in roi_mod.PREVIEW_NAMES
             ]
@@ -494,6 +927,7 @@ class AgentBridge:
                 'active': viewer is active,
                 'ndisplay': int(viewer.dims.ndisplay),
                 'current_step': [int(s) for s in viewer.dims.current_step],
+                'nsteps': [int(s) for s in viewer.dims.nsteps],
                 'axis_labels': [str(a) for a in viewer.dims.axis_labels],
                 'layers': layers,
             })
@@ -501,20 +935,33 @@ class AgentBridge:
         rois = []
         if self.app.roi_manager is not None:
             for i, r in enumerate(self.app.roi_manager.rois):
+                yx = np.asarray(r.yx, dtype=float)
+                bbox = None
+                if yx.ndim == 2 and len(yx) > 0:
+                    bbox = [
+                        float(np.min(yx[:, 0])),
+                        float(np.min(yx[:, 1])),
+                        float(np.max(yx[:, 0])),
+                        float(np.max(yx[:, 1])),
+                    ]
                 rois.append({
                     'index': i,
                     'name': r.name,
                     'kind': r.kind,
                     'n_points': int(len(r.yx)),
+                    'bbox': bbox,
                 })
 
         res = self.app.results
         rec = self.app.recorder_window
         state: dict[str, Any] = {
             'active_window': active.title if active is not None else None,
+            'permission_mode': self._permission_mode,
             'allow_exec': self.allow_exec,
+            'paused': self.paused,
             'windows': windows,
             'rois': rois,
+            'checkpoints': sorted(self._checkpoints.keys()),
             'results': {
                 'columns': list(res.columns),
                 'units': dict(res.column_units),
@@ -529,7 +976,8 @@ class AgentBridge:
         }
         if include_commands:
             state['commands'] = sorted(self.app._actions.keys())
-            state['macro_api'] = macros.MacroAPI.__doc__ or ''
+            state['safe_api_methods'] = list(SAFE_API_METHODS)
+            state['macro_api'] = _introspect_macro_api()
         return state
 
     def _handle_snapshot(
@@ -537,12 +985,65 @@ class AgentBridge:
         window: str | int | None = None,
         max_size: int = 1024,
         save_path: str | None = None,
+        mode: str = 'canvas',
+        bbox: list[int] | None = None,
+        roi_index: int | None = None,
+        montage_slices: int = 6,
+        layers: list[str] | None = None,
     ) -> dict[str, Any]:
+        from . import roi as roi_mod
         from .macros import MacroAPI
 
         api = MacroAPI(self.app)
         viewer = api.viewer(window)
-        arr = _capture_viewer_array(viewer)
+        mode_str = str(mode or 'canvas').lower()
+        if mode_str not in ('canvas', 'contours', 'side_by_side', 'montage'):
+            raise ValueError(f'unknown snapshot mode {mode!r}; expected canvas, contours, side_by_side, or montage')
+
+        # Optionally isolate requested layers for this snapshot only
+        saved_vis: list[tuple[Any, bool]] = []
+        if layers is not None:
+            want = set(layers)
+            for ly in viewer.layers:
+                if ly.name in roi_mod.PREVIEW_NAMES:
+                    continue
+                saved_vis.append((ly, bool(ly.visible)))
+                ly.visible = ly.name in want
+
+        try:
+            if mode_str == 'contours':
+                arr = _render_contours_rgb(viewer)
+            elif mode_str == 'side_by_side':
+                arr = _render_side_by_side_rgb(viewer)
+            elif mode_str == 'montage':
+                arr = _render_montage_rgb(viewer, n_slices=montage_slices)
+            else:
+                # When cropping by bbox/roi_index, use plane-space rendering so coordinates match pixels 1:1
+                if bbox is not None or roi_index is not None:
+                    arr = _render_contours_rgb(viewer)
+                else:
+                    arr = _capture_viewer_array(viewer)
+        finally:
+            for ly, vis in saved_vis:
+                ly.visible = vis
+
+        crop_box = bbox
+        if roi_index is not None:
+            if self.app.roi_manager is None or not (0 <= int(roi_index) < len(self.app.roi_manager.rois)):
+                raise IndexError(f'roi_index {roi_index} out of range')
+            r = self.app.roi_manager.rois[int(roi_index)]
+            yx = np.asarray(r.yx, dtype=float)
+            pad = 16
+            crop_box = [
+                int(np.floor(np.min(yx[:, 0]))) - pad,
+                int(np.floor(np.min(yx[:, 1]))) - pad,
+                int(np.ceil(np.max(yx[:, 0]))) + pad,
+                int(np.ceil(np.max(yx[:, 1]))) + pad,
+            ]
+
+        if crop_box is not None and mode_str != 'montage':
+            arr = _crop_rgb(arr, crop_box)
+
         png_bytes, width, height = _encode_png(arr, max_size=int(max_size or 0))
         out_path = None
         if save_path:
@@ -552,11 +1053,159 @@ class AgentBridge:
             out_path = str(p)
         return {
             'window': viewer.title,
+            'mode': mode_str,
             'width': width,
             'height': height,
             'mime_type': 'image/png',
             'base64': base64.b64encode(png_bytes).decode('ascii'),
             'path': out_path,
+        }
+
+    def _handle_view(
+        self,
+        window: str | int | None = None,
+        step: list[int] | None = None,
+        axis_step: dict[str, int] | None = None,
+        ndisplay: int | None = None,
+        layer: str | int | None = None,
+        visible: bool | None = None,
+        opacity: float | None = None,
+        contrast_limits: list[float] | None = None,
+        auto_contrast: bool = False,
+        colormap: str | None = None,
+        reset_view: bool = False,
+    ) -> dict[str, Any]:
+        """Safe, read-only-compatible UI navigation (sliders, visibility, contrast, LUT, 2D/3D)."""
+        from napari.layers import Image
+        from qtpy.QtWidgets import QApplication
+
+        from . import roi as roi_mod
+        from .macros import MacroAPI
+
+        api = MacroAPI(self.app)
+        viewer = api.viewer(window)
+        if window is not None:
+            self.app.windows.active = viewer
+
+        if ndisplay is not None:
+            if int(ndisplay) not in (2, 3):
+                raise ValueError('ndisplay must be 2 or 3')
+            viewer.dims.ndisplay = int(ndisplay)
+
+        if step is not None:
+            for d, val in enumerate(step):
+                if 0 <= d < viewer.dims.ndim:
+                    viewer.dims.set_current_step(d, int(val))
+
+        if axis_step is not None:
+            labels = [str(a).upper() for a in viewer.dims.axis_labels]
+            for ax_name, val in axis_step.items():
+                key = str(ax_name).upper()
+                if key not in labels:
+                    raise KeyError(f'no axis {ax_name!r}; available axes: {labels}')
+                viewer.dims.set_current_step(labels.index(key), int(val))
+
+        target_ly = None
+        if layer is not None or any(
+            x is not None for x in (visible, opacity, contrast_limits, colormap)
+        ) or auto_contrast:
+            if layer is None:
+                target_ly = roi_mod.target_image(viewer)
+                if target_ly is None and len(viewer.layers) > 0:
+                    target_ly = viewer.layers[-1]
+            elif isinstance(layer, int):
+                vis_layers = [ly for ly in viewer.layers if ly.name not in roi_mod.PREVIEW_NAMES]
+                target_ly = vis_layers[layer]
+            else:
+                for ly in viewer.layers:
+                    if ly.name == layer:
+                        target_ly = ly
+                        break
+                if target_ly is None:
+                    raise KeyError(f'no layer named {layer!r}')
+
+            if visible is not None:
+                target_ly.visible = bool(visible)
+            if opacity is not None:
+                target_ly.opacity = float(np.clip(float(opacity), 0.0, 1.0))
+            if isinstance(target_ly, Image):
+                if auto_contrast:
+                    stats = _compute_image_stats(target_ly, viewer)
+                    if stats is not None and stats['p99'] > stats['p1']:
+                        target_ly.contrast_limits = (stats['p1'], stats['p99'])
+                    elif stats is not None and stats['max'] > stats['min']:
+                        target_ly.contrast_limits = (stats['min'], stats['max'])
+                if contrast_limits is not None:
+                    if len(contrast_limits) != 2:
+                        raise ValueError('contrast_limits must be [low, high]')
+                    target_ly.contrast_limits = (float(contrast_limits[0]), float(contrast_limits[1]))
+                if colormap is not None:
+                    try:
+                        self.app.set_lut(str(colormap))
+                    except Exception:
+                        target_ly.colormap = str(colormap)
+
+        if reset_view:
+            viewer.reset_view()
+
+        QApplication.processEvents()
+        return {
+            'window': viewer.title,
+            'ndisplay': int(viewer.dims.ndisplay),
+            'current_step': [int(s) for s in viewer.dims.current_step],
+            'layer': self._layer_info(target_ly, viewer=viewer, include_stats=False) if target_ly is not None else None,
+        }
+
+    def _handle_action(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        record: bool = True,
+        comment: str | None = None,
+    ) -> dict[str, Any]:
+        """Tier-2 safe TIKI API call: invoke a whitelisted MacroAPI method without arbitrary Python."""
+        from qtpy.QtWidgets import QApplication
+
+        from .macros import MacroAPI
+
+        method_name = str(method).strip()
+        if method_name not in SAFE_API_METHODS:
+            raise ValueError(
+                f'method {method_name!r} is not in SAFE_API_METHODS; allowed: {list(SAFE_API_METHODS)}'
+            )
+        kwargs = dict(params or {})
+        args_repr = ', '.join(f'{k}={v!r}' for k, v in kwargs.items())
+        call_line = f'tiki.{method_name}({args_repr})'
+        self._require_permission('api', call_line)
+
+        before = self._capture_state_marker()
+        api = MacroAPI(self.app)
+        fn = getattr(api, method_name)
+        ret = fn(**kwargs)
+        QApplication.processEvents()
+        after = self._capture_state_marker()
+        diff = self._diff_state_markers(before, after)
+
+        recorded = False
+        if record:
+            rec = self.app.show_macro_recorder()
+            if not rec.paused:
+                rec.record_block(call_line, comment=comment)
+                recorded = True
+
+        active = self.app.windows.active
+        ret_summary = getattr(ret, 'name', None) or getattr(ret, 'title', None)
+        if ret_summary is None and isinstance(ret, (int, float, bool, str, list, dict)):
+            ret_summary = ret
+        return {
+            'ok': True,
+            'method': method_name,
+            'call': call_line,
+            'result': _json_safe(ret_summary),
+            'recorded': recorded,
+            'diff': diff,
+            'active_window': active.title if active is not None else None,
+            'layers': after['layers'],
         }
 
     def _handle_exec(
@@ -572,20 +1221,11 @@ class AgentBridge:
 
         if not isinstance(code, str) or not code.strip():
             raise ValueError('code must be a non-empty Python string')
-        if not self.allow_exec:
-            approved = False
-            if self._confirm_exec is not None:
-                approved = bool(self._confirm_exec(self.connected_client or 'Agent', code))
-            if not approved:
-                raise PermissionError(
-                    'Python execution (tiki_exec) is disabled in read-only mode. '
-                    'Enable Plugins > Allow Agent Python Execution in TIKI (or approve the prompt).'
-                )
-            self.allow_exec = True
-            self._notify_status()
+        self._require_permission('exec', code)
         if reset_namespace:
             self._namespace.clear()
 
+        before = self._capture_state_marker()
         ok, output, ns = macros.run_code(
             self.app,
             code,
@@ -603,14 +1243,16 @@ class AgentBridge:
                 recorded = True
 
         QApplication.processEvents()
+        after = self._capture_state_marker()
         active = self.app.windows.active
         return {
             'ok': ok,
             'output': output,
             'recorded': recorded,
+            'diff': self._diff_state_markers(before, after),
             'active_window': active.title if active is not None else None,
             'windows': [v.title for v in self.app.windows.viewers],
-            'layers': [ly.name for ly in active.layers] if active is not None else [],
+            'layers': after['layers'],
         }
 
     def _handle_macro(
@@ -618,6 +1260,7 @@ class AgentBridge:
         action: str = 'get',
         code: str | None = None,
         path: str | None = None,
+        run: bool = False,
     ) -> dict[str, Any]:
         from . import macros
 
@@ -629,6 +1272,57 @@ class AgentBridge:
                 'paused': bool(rec.paused) if rec is not None else False,
                 'code': rec.code() if rec is not None else macros.MacroRecorderWindow.HEADER,
             }
+        if action == 'verify':
+            rec = self.app.recorder_window
+            text = code if code is not None else (rec.code() if rec is not None else '')
+            if not text.strip():
+                return {'valid': False, 'syntax_ok': False, 'error': 'macro is empty', 'unknown_tiki_attrs': []}
+            try:
+                tree = ast.parse(text, filename='<macro-verify>')
+            except SyntaxError as exc:
+                return {
+                    'valid': False,
+                    'syntax_ok': False,
+                    'error': f'SyntaxError at line {exc.lineno}: {exc.msg}',
+                    'unknown_tiki_attrs': [],
+                }
+            known_attrs = {name for name in dir(macros.MacroAPI) if not name.startswith('_')}
+            unknown: list[str] = []
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == 'tiki'
+                    and node.attr not in known_attrs
+                ):
+                    if node.attr not in unknown:
+                        unknown.append(node.attr)
+            res: dict[str, Any] = {
+                'valid': len(unknown) == 0,
+                'syntax_ok': True,
+                'unknown_tiki_attrs': unknown,
+                'lines': len(text.splitlines()),
+                'ran': False,
+            }
+            if run:
+                self._require_permission('exec', text)
+                before = self._capture_state_marker()
+                ok, output, _ = macros.run_code(
+                    self.app,
+                    text,
+                    filename='<macro-verify>',
+                    namespace={},
+                    pause_recorder=True,
+                )
+                after = self._capture_state_marker()
+                res['ran'] = True
+                res['ok'] = ok
+                res['output'] = output
+                res['diff'] = self._diff_state_markers(before, after)
+                res['valid'] = bool(ok and len(unknown) == 0)
+            return res
+
+        self._require_not_paused(f'macro({action})')
         if action == 'append':
             if not code:
                 raise ValueError('code is required for macro action="append"')
@@ -678,6 +1372,7 @@ class AgentBridge:
     def _handle_results(self, action: str = 'get') -> dict[str, Any]:
         res = self.app.results
         if action == 'clear':
+            self._require_not_paused('results(clear)')
             res.clear()
             return {'cleared': True, 'row_count': 0}
         if action != 'get':
@@ -695,11 +1390,270 @@ class AgentBridge:
     def _handle_undo(self) -> dict[str, Any]:
         from .app import TikiError
 
+        self._require_not_paused('undo')
         try:
             self.app.undo()
             return {'undone': True, 'status': self.app.status_label.text()}
         except TikiError as exc:
             return {'undone': False, 'error': str(exc)}
+
+    def _handle_checkpoint(
+        self,
+        action: str = 'list',
+        name: str | None = None,
+        window: str | int | None = None,
+    ) -> dict[str, Any]:
+        """Save/restore named snapshots of layers, ROIs, and Results for branch-and-compare."""
+        from napari.layers import Image, Labels, Points, Shapes
+        from qtpy.QtWidgets import QApplication
+
+        from . import roi as roi_mod
+        from .macros import MacroAPI
+
+        act = str(action).lower()
+        if act == 'list':
+            return {
+                'checkpoints': [
+                    {
+                        'name': k,
+                        'window': v['window'],
+                        'layers': [ly['name'] for ly in v['layers']],
+                        'roi_count': len(v['rois']),
+                        'results_rows': len(v['results_rows']),
+                    }
+                    for k, v in self._checkpoints.items()
+                ]
+            }
+
+        if not name or not str(name).strip():
+            raise ValueError(f'name is required for checkpoint action={act!r}')
+        key = str(name).strip()
+
+        if act == 'delete':
+            removed = self._checkpoints.pop(key, None) is not None
+            return {'deleted': removed, 'name': key}
+
+        if act == 'save':
+            api = MacroAPI(self.app)
+            viewer = api.viewer(window)
+            saved_layers: list[dict[str, Any]] = []
+            for ly in viewer.layers:
+                if ly.name in roi_mod.PREVIEW_NAMES:
+                    continue
+                entry: dict[str, Any] = {
+                    'type': type(ly).__name__,
+                    'name': ly.name,
+                    'visible': bool(ly.visible),
+                    'opacity': float(ly.opacity),
+                    'scale': tuple(float(s) for s in ly.scale),
+                    'translate': tuple(float(t) for t in ly.translate),
+                    'metadata': copy.deepcopy(dict(ly.metadata or {})),
+                }
+                if isinstance(ly, Image):
+                    entry['data'] = np.array(ly.data, copy=True)
+                    entry['contrast_limits'] = tuple(float(x) for x in ly.contrast_limits)
+                    entry['colormap'] = getattr(ly.colormap, 'name', str(ly.colormap))
+                    entry['rgb'] = bool(ly.rgb)
+                elif isinstance(ly, Labels):
+                    entry['data'] = np.array(ly.data, copy=True)
+                elif isinstance(ly, (Shapes, Points)):
+                    entry['data'] = copy.deepcopy(ly.data)
+                    if isinstance(ly, Shapes):
+                        entry['shape_type'] = list(ly.shape_type)
+                saved_layers.append(entry)
+
+            rois = (
+                copy.deepcopy(list(self.app.roi_manager.rois))
+                if self.app.roi_manager is not None
+                else []
+            )
+            results_rows = copy.deepcopy(list(self.app.results.rows))
+            # Cap at 10 checkpoints (evict oldest)
+            if key not in self._checkpoints and len(self._checkpoints) >= 10:
+                oldest = next(iter(self._checkpoints))
+                del self._checkpoints[oldest]
+            self._checkpoints[key] = {
+                'window': viewer.title,
+                'layers': saved_layers,
+                'rois': rois,
+                'results_rows': results_rows,
+            }
+            return {
+                'saved': True,
+                'name': key,
+                'window': viewer.title,
+                'layers': [ly['name'] for ly in saved_layers],
+                'roi_count': len(rois),
+                'results_rows': len(results_rows),
+            }
+
+        if act == 'restore':
+            self._require_permission('api', f'checkpoint.restore({key!r})')
+            cp = self._checkpoints.get(key)
+            if cp is None:
+                raise KeyError(f'no checkpoint named {key!r}; available: {sorted(self._checkpoints)}')
+            api = MacroAPI(self.app)
+            viewer = api.viewer(window if window is not None else cp['window'])
+            for ly in list(viewer.layers):
+                if ly.name not in roi_mod.PREVIEW_NAMES:
+                    viewer.layers.remove(ly)
+            for entry in cp['layers']:
+                kind = entry['type']
+                common = {
+                    'name': entry['name'],
+                    'visible': entry['visible'],
+                    'opacity': entry['opacity'],
+                    'scale': entry['scale'],
+                    'translate': entry['translate'],
+                    'metadata': copy.deepcopy(entry['metadata']),
+                }
+                if kind == 'Image':
+                    viewer.add_image(
+                        np.array(entry['data'], copy=True),
+                        contrast_limits=entry['contrast_limits'],
+                        colormap=entry['colormap'],
+                        rgb=entry['rgb'],
+                        **common,
+                    )
+                elif kind == 'Labels':
+                    viewer.add_labels(np.array(entry['data'], copy=True), **common)
+                elif kind == 'Points':
+                    viewer.add_points(copy.deepcopy(entry['data']), **common)
+                elif kind == 'Shapes':
+                    viewer.add_shapes(
+                        copy.deepcopy(entry['data']),
+                        shape_type=entry.get('shape_type', 'polygon'),
+                        **common,
+                    )
+            if self.app.roi_manager is not None:
+                self.app.roi_manager.clear()
+                if cp['rois']:
+                    self.app.roi_manager.add(copy.deepcopy(cp['rois']))
+            self.app.results.clear()
+            if cp['results_rows']:
+                self.app.results.add_rows(copy.deepcopy(cp['results_rows']))
+            self.app.reapply_tool(viewer)
+            QApplication.processEvents()
+            return {
+                'restored': True,
+                'name': key,
+                'window': viewer.title,
+                'layers': [ly['name'] for ly in cp['layers']],
+                'roi_count': len(cp['rois']),
+                'results_rows': len(cp['results_rows']),
+            }
+
+        raise ValueError(f'unknown checkpoint action {action!r}; expected save, restore, list, or delete')
+
+    def _handle_compare(
+        self,
+        layer_a: str | int,
+        layer_b: str | int,
+        window: str | int | None = None,
+    ) -> dict[str, Any]:
+        """Quantitatively compare two Labels layers or two Image layers in a window."""
+        from napari.layers import Image, Labels
+
+        from . import roi as roi_mod
+        from .macros import MacroAPI
+
+        api = MacroAPI(self.app)
+        viewer = api.viewer(window)
+        vis_layers = [ly for ly in viewer.layers if ly.name not in roi_mod.PREVIEW_NAMES]
+
+        def _resolve(ref):
+            if isinstance(ref, int):
+                return vis_layers[ref]
+            for ly in vis_layers:
+                if ly.name == ref:
+                    return ly
+            raise KeyError(f'no layer named {ref!r}; layers: {[ly.name for ly in vis_layers]}')
+
+        la, lb = _resolve(layer_a), _resolve(layer_b)
+        step = tuple(int(s) for s in viewer.dims.current_step)
+        a = _extract_2d_plane(la.data, step, is_rgb=bool(getattr(la, 'rgb', False)))
+        b = _extract_2d_plane(lb.data, step, is_rgb=bool(getattr(lb, 'rgb', False)))
+        if a.shape != b.shape:
+            raise ValueError(f'layer shapes differ: {la.name} {a.shape} vs {lb.name} {b.shape}')
+
+        if isinstance(la, Labels) and isinstance(lb, Labels):
+            def _label_summary(arr: np.ndarray) -> dict[str, Any]:
+                vals, counts = np.unique(arr, return_counts=True)
+                fg = vals > 0
+                counts = counts[fg]
+                if counts.size == 0:
+                    return {'num_labels': 0, 'fg_pixels': 0, 'area_min': 0, 'area_median': 0.0, 'area_mean': 0.0, 'area_max': 0}
+                return {
+                    'num_labels': int(counts.size),
+                    'fg_pixels': int(counts.sum()),
+                    'area_min': int(counts.min()),
+                    'area_median': float(np.median(counts)),
+                    'area_mean': float(np.mean(counts)),
+                    'area_max': int(counts.max()),
+                }
+
+            ma, mb = a > 0, b > 0
+            inter = int(np.count_nonzero(ma & mb))
+            union = int(np.count_nonzero(ma | mb))
+            fg_sum = int(np.count_nonzero(ma)) + int(np.count_nonzero(mb))
+            return {
+                'kind': 'labels',
+                'layer_a': la.name,
+                'layer_b': lb.name,
+                'stats_a': _label_summary(a),
+                'stats_b': _label_summary(b),
+                'foreground_iou': float(inter / union) if union > 0 else 1.0,
+                'foreground_dice': float(2.0 * inter / fg_sum) if fg_sum > 0 else 1.0,
+                'pixel_agreement': float(np.mean(ma == mb)),
+            }
+
+        if isinstance(la, Image) and isinstance(lb, Image):
+            fa = a.astype(np.float64)
+            fb = b.astype(np.float64)
+            diff = fa - fb
+            sa, sb = float(np.std(fa)), float(np.std(fb))
+            corr = float(np.corrcoef(fa.ravel(), fb.ravel())[0, 1]) if (sa > 0 and sb > 0) else 1.0
+            return {
+                'kind': 'image',
+                'layer_a': la.name,
+                'layer_b': lb.name,
+                'mae': float(np.mean(np.abs(diff))),
+                'rmse': float(np.sqrt(np.mean(diff ** 2))),
+                'max_abs_diff': float(np.max(np.abs(diff))),
+                'pearson_r': corr,
+            }
+
+        raise TypeError(f'cannot compare {type(la).__name__} with {type(lb).__name__}')
+
+    def _handle_ask_user(
+        self,
+        message: str,
+        choices: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Interactive handoff: ask the user a question or invite them to annotate in TIKI."""
+        if not isinstance(message, str) or not message.strip():
+            raise ValueError('message must be a non-empty string')
+        if self._ask_user is None:
+            raise RuntimeError('interactive ask_user is not available in this TIKI session')
+        reply = self._ask_user(self.connected_client or 'Agent', message.strip(), list(choices) if choices else None)
+        active = self.app.windows.active
+        rois = len(self.app.roi_manager.rois) if self.app.roi_manager is not None else 0
+        return {
+            'response': reply,
+            'active_window': active.title if active is not None else None,
+            'roi_count': rois,
+            'layers': [ly.name for ly in active.layers] if active is not None else [],
+        }
+
+    def _handle_activity(self, action: str = 'get', limit: int = 50) -> dict[str, Any]:
+        act = str(action).lower()
+        if act == 'clear':
+            self._activity.clear()
+            return {'cleared': True, 'count': 0}
+        if act != 'get':
+            raise ValueError(f'unknown activity action {action!r}')
+        entries = list(self._activity)[-max(1, int(limit)):]
+        return {'count': len(self._activity), 'entries': entries}
 
 
 # ------------------------------------------------------------------ client
@@ -820,6 +1774,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='tiki-bridge', description='Talk to a running TIKI Agent Bridge.')
     parser.add_argument('--socket', default=None, help='override bridge socket name')
     parser.add_argument('--client', default='CLI', help='client name shown in TIKI toolbar indicator')
+    parser.add_argument('--timeout', type=float, default=60.0, help='RPC timeout in seconds')
     sub = parser.add_subparsers(dest='cmd', required=True)
     sub.add_parser('ping')
     st = sub.add_parser('state')
@@ -830,21 +1785,31 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument('--comment', default=None)
     sn = sub.add_parser('snapshot')
     sn.add_argument('--window', default=None)
+    sn.add_argument('--mode', choices=['canvas', 'contours', 'side_by_side', 'montage'], default='canvas')
     sn.add_argument('--max-size', type=int, default=1024)
     sn.add_argument('--out', default=None, help='save PNG to path')
     mc = sub.add_parser('macro')
-    mc.add_argument('action', choices=['get', 'clear', 'open_editor', 'save'], default='get', nargs='?')
+    mc.add_argument('action', choices=['get', 'clear', 'open_editor', 'save', 'verify'], default='get', nargs='?')
     mc.add_argument('--path', default=None)
+    mc.add_argument('--run', action='store_true', help='execute macro in fresh namespace when verifying')
     rs = sub.add_parser('results')
     rs.add_argument('action', choices=['get', 'clear'], default='get', nargs='?')
     sub.add_parser('undo')
+    cp = sub.add_parser('compare')
+    cp.add_argument('layer_a')
+    cp.add_argument('layer_b')
+    cp.add_argument('--window', default=None)
+    act = sub.add_parser('activity')
+    act.add_argument('action', choices=['get', 'clear'], default='get', nargs='?')
 
     args = parser.parse_args(argv)
     try:
         if args.cmd == 'ping':
-            res = send_request('ping', name=args.socket, client=args.client)
+            res = send_request('ping', name=args.socket, client=args.client, timeout=args.timeout)
         elif args.cmd == 'state':
-            res = send_request('state', {'include_commands': args.commands}, name=args.socket, client=args.client)
+            res = send_request(
+                'state', {'include_commands': args.commands}, name=args.socket, client=args.client, timeout=args.timeout
+            )
         elif args.cmd == 'exec':
             code = sys.stdin.read() if args.code == '-' else args.code
             res = send_request(
@@ -852,22 +1817,40 @@ def main(argv: list[str] | None = None) -> int:
                 {'code': code, 'record': not args.no_record, 'comment': args.comment},
                 name=args.socket,
                 client=args.client,
+                timeout=args.timeout,
             )
         elif args.cmd == 'snapshot':
             res = send_request(
                 'snapshot',
-                {'window': args.window, 'max_size': args.max_size, 'save_path': args.out},
+                {'window': args.window, 'mode': args.mode, 'max_size': args.max_size, 'save_path': args.out},
                 name=args.socket,
                 client=args.client,
+                timeout=args.timeout,
             )
             if args.out:
                 res = {k: v for k, v in res.items() if k != 'base64'}
         elif args.cmd == 'macro':
-            res = send_request('macro', {'action': args.action, 'path': args.path}, name=args.socket, client=args.client)
+            res = send_request(
+                'macro',
+                {'action': args.action, 'path': args.path, 'run': args.run},
+                name=args.socket,
+                client=args.client,
+                timeout=args.timeout,
+            )
         elif args.cmd == 'results':
-            res = send_request('results', {'action': args.action}, name=args.socket, client=args.client)
+            res = send_request('results', {'action': args.action}, name=args.socket, client=args.client, timeout=args.timeout)
         elif args.cmd == 'undo':
-            res = send_request('undo', name=args.socket, client=args.client)
+            res = send_request('undo', name=args.socket, client=args.client, timeout=args.timeout)
+        elif args.cmd == 'compare':
+            res = send_request(
+                'compare',
+                {'layer_a': args.layer_a, 'layer_b': args.layer_b, 'window': args.window},
+                name=args.socket,
+                client=args.client,
+                timeout=args.timeout,
+            )
+        elif args.cmd == 'activity':
+            res = send_request('activity', {'action': args.action}, name=args.socket, client=args.client, timeout=args.timeout)
         else:
             return 2
     except BridgeError as exc:
