@@ -53,8 +53,9 @@ jobs:
       - name: Install TIKI
         run: python -m pip install -e ".[test]"
       - name: Run desktop smoke tests (startup, sample, bridge auth/permissions, TIFF save)
+        # Windows and macOS GitHub runners provide a native GUI/OpenGL context;
+        # forcing QT_QPA_PLATFORM=offscreen disables QOpenGLWidget on Windows.
         env:
-          QT_QPA_PLATFORM: offscreen
           TIKI_CONFIG_DIR: ${{ runner.temp }}/tiki-config
         run: >-
           python -m pytest -q
