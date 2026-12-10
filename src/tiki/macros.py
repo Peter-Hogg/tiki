@@ -326,6 +326,15 @@ class MacroAPI:
                     info.axes[idx].unit = unit
             info.source, info.confident = 'macro', True
             axes_mod.apply(v, ly, info)
+        from . import metadata as meta_mod
+
+        if hasattr(self._app, 'record_human_event'):
+            self._app.record_human_event(
+                action='Set Scale',
+                mutated=True,
+                layers=[meta_mod.layer_ref(ly) for _v, ly in targets],
+                params={'step_x': sx, 'step_y': sy, 'unit': unit, 'global_scale': global_scale},
+            )
 
     def filter(self, key: str, whole_stack: bool = True, three_d: bool = False, **params):
         """Run a TIKI filter ('gaussian', 'mean', 'median', 'minimum', 'maximum', 'variance', 'tophat', 'unsharp', 'frangi', 'background')."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 import threading
 import time
@@ -39,8 +40,11 @@ from qtpy.QtWidgets import (
 
 from . import axes as axes_mod
 from . import io, nd, ops, recent, style
+from . import metadata as meta_mod
 from . import roi as roi_mod
+from . import settings as settings_mod
 from .icons import tool_icon
+from .ledger import SessionLedger
 from .manager import WindowManager
 from .widgets import ProfileWindow, ResultsTable
 
@@ -110,6 +114,18 @@ class Tiki(QMainWindow):
         self.traces: list = []  # open TracesWindows (exported by Send to Notebook)
         self._last_roi: tuple[np.ndarray, str] | None = None
         self._undo_stack: list[dict] = []
+        self.memory_settings = settings_mod.load()
+        self.UNDO_MAX = self.memory_settings.undo_max_steps
+        self.UNDO_MAX_BYTES = self.memory_settings.undo_max_bytes
+        self.ledger = SessionLedger()
+        self._ledger_in_bridge_call = False
+        self._hooked_viewers: set[int] = set()
+        self._hooked_label_layers: set[int] = set()
+        self._pending_paint: dict[int, dict] = {}
+        self._paint_flush_timer = QTimer(self)
+        self._paint_flush_timer.setSingleShot(True)
+        self._paint_flush_timer.setInterval(250)
+        self._paint_flush_timer.timeout.connect(self.flush_paint_strokes)
         self.wand_tolerance: float = 10.0
         self.measurements: set[str] = set(ops.DEFAULT_MEASUREMENTS)
 
@@ -119,6 +135,7 @@ class Tiki(QMainWindow):
         )
         self.windows.active_changed.connect(self._on_active_changed)
         self.windows.windows_changed.connect(self._prune_undo_stack)
+        self.windows.windows_changed.connect(self._sync_viewer_hooks)
         self.windows.cursor_moved.connect(self._on_cursor)
         self.windows.ndisplay_changed.connect(self._on_ndisplay)
         self.windows.files_dropped.connect(self.open_dropped)
@@ -228,6 +245,9 @@ class Tiki(QMainWindow):
         self._add(m, 'Clear Outside', lambda: self._process('clear_selection', outside=True))
         m.addSeparator()
         self._add(m, 'Invert', self.invert)
+        m.addSeparator()
+        opts = m.addMenu('Options')
+        self._add(opts, 'Memory / Limits…', self.memory_options_dialog)
 
         m = mb.addMenu('&Image')
         img_type = m.addMenu('Type')
@@ -1281,23 +1301,221 @@ class Tiki(QMainWindow):
 
     def push_undo_data(self, label: str, viewer, layer, in_place: bool = False) -> bool:
         """Snapshot ``layer.data`` and axes before an edit without materializing oversized lazy arrays."""
+        meta_mod.ensure_identity(layer)
+        rev_before = meta_mod.get_revision(layer)
         entry = self._snapshot_layer_state(label, viewer, layer, in_place=in_place)
         if entry is None:
             self._undo_stack.append(
                 {'kind': 'too_large', 'label': label, 'viewer': viewer, 'layer': layer, 'bytes': 0}
             )
             self._trim_undo_stack()
-            return False
-        self._undo_stack.append(entry)
-        self._trim_undo_stack()
-        return True
+            ok = False
+        else:
+            self._undo_stack.append(entry)
+            self._trim_undo_stack()
+            ok = True
+        rev_after = meta_mod.bump_revision(layer)
+        self.record_human_event(
+            action=label,
+            mutated=True,
+            layers=[meta_mod.layer_ref(layer)],
+            extra={
+                'revision_before': rev_before,
+                'revision_after': rev_after,
+                'window': getattr(viewer, 'title', None),
+            },
+        )
+        return ok
 
     def push_undo_layer(self, label: str, viewer, layer) -> None:
         """Register a newly created layer so Edit ▸ Undo removes it."""
+        meta_mod.ensure_identity(layer)
+        self._attach_layer_hooks(layer)
         self._undo_stack.append(
             {'kind': 'layer', 'label': label, 'viewer': viewer, 'layer': layer, 'bytes': 0}
         )
         self._trim_undo_stack()
+        self.record_human_event(
+            action=label,
+            mutated=True,
+            layers=[meta_mod.layer_ref(layer)],
+            extra={'window': getattr(viewer, 'title', None)},
+        )
+
+    # ------------------------------------------------------ provenance hooks
+
+    def record_human_event(
+        self,
+        *,
+        action: str,
+        ok: bool = True,
+        mutated: bool = False,
+        layers: list[dict] | None = None,
+        params: dict | None = None,
+        error: str | None = None,
+        extra: dict | None = None,
+    ) -> dict | None:
+        """Record a human GUI event in ``self.ledger`` (skipped during bridge RPC calls)."""
+        if self._ledger_in_bridge_call:
+            return None
+        return self.ledger.record(
+            actor='human',
+            source='gui',
+            action=action,
+            ok=ok,
+            mutated=mutated,
+            layers=layers,
+            params=params,
+            error=error,
+            extra=extra,
+        )
+
+    def _sync_viewer_hooks(self) -> None:
+        open_ids = {id(v) for v in self.windows.viewers}
+        self._hooked_viewers &= open_ids
+        for viewer in self.windows.viewers:
+            vid = id(viewer)
+            for ly in viewer.layers:
+                if ly.name not in roi_mod.PREVIEW_NAMES:
+                    self._attach_layer_hooks(ly)
+            if vid not in self._hooked_viewers:
+                self._hooked_viewers.add(vid)
+                viewer.layers.events.inserted.connect(self._on_layer_inserted)
+
+    def _on_layer_inserted(self, event) -> None:
+        ly = getattr(event, 'value', None)
+        if ly is not None and getattr(ly, 'name', None) not in roi_mod.PREVIEW_NAMES:
+            self._attach_layer_hooks(ly)
+
+    def _attach_layer_hooks(self, layer) -> None:
+        meta_mod.ensure_identity(layer)
+        if isinstance(layer, Labels):
+            lid = id(layer)
+            if lid not in self._hooked_label_layers:
+                self._hooked_label_layers.add(lid)
+                paint_emitter = getattr(getattr(layer, 'events', None), 'paint', None)
+                if paint_emitter is not None:
+                    paint_emitter.connect(lambda ev, ly=layer: self._on_labels_paint(ly, ev))
+
+    def _on_labels_paint(self, layer, event) -> None:
+        atoms = getattr(event, 'value', None)
+        if not atoms:
+            return
+        lid = id(layer)
+        buf = self._pending_paint.get(lid)
+        if buf is None:
+            buf = {
+                'layer': layer,
+                'atoms': [],
+                'tool': str(getattr(layer, 'mode', 'paint')),
+            }
+            self._pending_paint[lid] = buf
+        if isinstance(atoms, (list, tuple)):
+            buf['atoms'].extend(atoms)
+        else:
+            buf['atoms'].append(atoms)
+        self._paint_flush_timer.start()
+
+    def flush_paint_strokes(self) -> None:
+        """Coalesce buffered Labels paint atoms into one ledger event per layer."""
+        if not self._pending_paint:
+            return
+        pending = list(self._pending_paint.values())
+        self._pending_paint.clear()
+        for buf in pending:
+            layer = buf['layer']
+            atoms = buf['atoms']
+            if not atoms:
+                continue
+            data = getattr(layer, 'data', None)
+            if not isinstance(data, np.ndarray):
+                # Still bump revision & record minimal event without materializing lazy arrays
+                rev_before = meta_mod.get_revision(layer)
+                rev_after = meta_mod.bump_revision(layer, manual=True)
+                self.record_human_event(
+                    action='label_paint',
+                    mutated=True,
+                    layers=[meta_mod.layer_ref(layer)],
+                    extra={
+                        'tool': buf['tool'],
+                        'revision_before': rev_before,
+                        'revision_after': rev_after,
+                    },
+                )
+                continue
+
+            ndim = data.ndim
+            mins = [data.shape[d] for d in range(ndim)]
+            maxs = [0 for _ in range(ndim)]
+            label_value = None
+            changed_pixels = 0
+            valid_atoms = []
+
+            for atom in atoms:
+                slice_key = getattr(atom, 'slice_key', None)
+                mask = getattr(atom, 'mask', None)
+                old_vals = getattr(atom, 'old_values', None)
+                new_val = getattr(atom, 'new_value', None)
+                if slice_key is None or mask is None or old_vals is None:
+                    continue
+                if new_val is not None:
+                    try:
+                        label_value = int(new_val)
+                    except (TypeError, ValueError):
+                        label_value = str(new_val)
+                # Normalize slice_key to (start, stop) per axis
+                norm_slices: list[tuple[int, int]] = []
+                for d, sk in enumerate(slice_key):
+                    if isinstance(sk, slice):
+                        s0, s1, _ = sk.indices(data.shape[d])
+                    else:
+                        idx = int(sk)
+                        s0, s1 = idx, idx + 1
+                    norm_slices.append((s0, s1))
+                    if s0 < mins[d]:
+                        mins[d] = s0
+                    if s1 > maxs[d]:
+                        maxs[d] = s1
+                changed_pixels += int(np.count_nonzero(mask))
+                valid_atoms.append((norm_slices, mask, old_vals))
+
+            if not valid_atoms or any(maxs[d] <= mins[d] for d in range(ndim)):
+                continue
+
+            bbox_slices = tuple(slice(mins[d], maxs[d]) for d in range(ndim))
+            after_region = np.array(data[bbox_slices], copy=True)
+            before_region = after_region.copy()
+            # Rewind atoms in reverse order to reconstruct exact before_region
+            for norm_slices, mask, old_vals in reversed(valid_atoms):
+                rel = tuple(
+                    slice(norm_slices[d][0] - mins[d], norm_slices[d][1] - mins[d])
+                    for d in range(ndim)
+                )
+                sub = before_region[rel]
+                try:
+                    sub[mask] = old_vals
+                except Exception:
+                    pass
+
+            before_hash = hashlib.sha256(np.ascontiguousarray(before_region).tobytes()).hexdigest()
+            after_hash = hashlib.sha256(np.ascontiguousarray(after_region).tobytes()).hexdigest()
+            rev_before = meta_mod.get_revision(layer)
+            rev_after = meta_mod.bump_revision(layer, manual=True)
+            self.record_human_event(
+                action='label_paint',
+                mutated=True,
+                layers=[meta_mod.layer_ref(layer)],
+                extra={
+                    'tool': buf['tool'],
+                    'label_value': label_value,
+                    'bbox': [[int(mins[d]), int(maxs[d])] for d in range(ndim)],
+                    'changed_pixels': int(changed_pixels),
+                    'before_hash': before_hash,
+                    'after_hash': after_hash,
+                    'revision_before': rev_before,
+                    'revision_after': rev_after,
+                },
+            )
 
     def _trim_undo_stack(self) -> None:
         while len(self._undo_stack) > self.UNDO_MAX:
@@ -1327,6 +1545,7 @@ class Tiki(QMainWindow):
 
     def undo(self) -> None:
         """Undo the last Labels paint stroke, destructive crop, or added layer."""
+        self.flush_paint_strokes()
         viewer = self.windows.active
         if viewer is not None:
             active = viewer.layers.selection.active
@@ -1370,6 +1589,122 @@ class Tiki(QMainWindow):
             return
 
         raise TikiError('nothing to undo')
+
+    def apply_memory_settings(
+        self,
+        cfg: settings_mod.MemorySettings,
+        *,
+        persist: bool = True,
+    ) -> settings_mod.MemorySettings:
+        """Apply Undo and Agent Checkpoint memory budgets live (and optionally save to disk)."""
+        if persist:
+            settings_mod.save(cfg)
+            cfg = settings_mod.load()
+        self.memory_settings = cfg
+        self.UNDO_MAX = cfg.undo_max_steps
+        self.UNDO_MAX_BYTES = cfg.undo_max_bytes
+        self._trim_undo_stack()
+        if self.agent_bridge is not None:
+            self.agent_bridge.apply_checkpoint_budget(
+                max_bytes=cfg.checkpoint_max_bytes,
+                max_count=cfg.checkpoint_max_count,
+                disk_spill_bytes=cfg.checkpoint_disk_spill_bytes,
+            )
+        return cfg
+
+    def memory_options_dialog(self) -> None:
+        """Edit ▸ Options ▸ Memory & Limits… — configure Undo and Checkpoint budgets."""
+        cfg = self.memory_settings
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Memory & Limits')
+        layout = QVBoxLayout(dlg)
+
+        form = QFormLayout()
+
+        undo_mb = QSpinBox(dlg)
+        undo_mb.setRange(16, 65536)
+        undo_mb.setSingleStep(64)
+        undo_mb.setSuffix(' MB')
+        undo_mb.setValue(cfg.undo_max_mb)
+        form.addRow('Undo memory budget:', undo_mb)
+
+        undo_steps = QSpinBox(dlg)
+        undo_steps.setRange(1, 100)
+        undo_steps.setValue(cfg.undo_max_steps)
+        form.addRow('Max undo steps:', undo_steps)
+
+        cp_mb = QSpinBox(dlg)
+        cp_mb.setRange(32, 65536)
+        cp_mb.setSingleStep(64)
+        cp_mb.setSuffix(' MB')
+        cp_mb.setValue(cfg.checkpoint_max_mb)
+        form.addRow('Checkpoint RAM budget:', cp_mb)
+
+        cp_count = QSpinBox(dlg)
+        cp_count.setRange(1, 50)
+        cp_count.setValue(cfg.checkpoint_max_count)
+        form.addRow('Max checkpoints:', cp_count)
+
+        spill_mb = QSpinBox(dlg)
+        spill_mb.setRange(0, 4096)
+        spill_mb.setSingleStep(16)
+        spill_mb.setSuffix(' MB')
+        spill_mb.setSpecialValueText('0 MB (always disk)')
+        spill_mb.setToolTip(
+            'Checkpoint layers larger than this threshold are saved as temporary .npy files on disk '
+            'instead of RAM. Set to 0 MB to spill all checkpoint arrays to disk.'
+        )
+        spill_mb.setValue(cfg.checkpoint_disk_spill_mb)
+        form.addRow('Checkpoint disk-spill threshold:', spill_mb)
+
+        layout.addLayout(form)
+
+        undo_used = sum(e.get('bytes', 0) for e in self._undo_stack) / (2**20)
+        cp_ram = 0.0
+        cp_disk = 0.0
+        if self.agent_bridge is not None:
+            usage = self.agent_bridge.checkpoint_usage()
+            cp_ram = usage['ram_bytes'] / (2**20)
+            cp_disk = usage['disk_bytes'] / (2**20)
+        usage_label = QLabel(
+            f'Current usage — Undo: {undo_used:.1f} MB ({len(self._undo_stack)} steps), '
+            f'Checkpoints: {cp_ram:.1f} MB RAM / {cp_disk:.1f} MB disk',
+            dlg,
+        )
+        usage_label.setStyleSheet('color: #555; font-size: 11px;')
+        layout.addWidget(usage_label)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.RestoreDefaults,
+            dlg,
+        )
+        defaults = settings_mod.MemorySettings()
+
+        def _reset_defaults() -> None:
+            undo_mb.setValue(defaults.undo_max_mb)
+            undo_steps.setValue(defaults.undo_max_steps)
+            cp_mb.setValue(defaults.checkpoint_max_mb)
+            cp_count.setValue(defaults.checkpoint_max_count)
+            spill_mb.setValue(defaults.checkpoint_disk_spill_mb)
+
+        buttons.button(QDialogButtonBox.RestoreDefaults).clicked.connect(_reset_defaults)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+
+        if dlg.exec_() == QDialog.Accepted:
+            updated = settings_mod.MemorySettings(
+                undo_max_mb=undo_mb.value(),
+                undo_max_steps=undo_steps.value(),
+                checkpoint_max_mb=cp_mb.value(),
+                checkpoint_max_count=cp_count.value(),
+                checkpoint_disk_spill_mb=spill_mb.value(),
+            )
+            self.apply_memory_settings(updated, persist=True)
+            self.status(
+                f'Memory limits updated (Undo {updated.undo_max_mb} MB, '
+                f'Checkpoints {updated.checkpoint_max_mb} MB RAM / spill >{updated.checkpoint_disk_spill_mb} MB)'
+            )
 
     def restore_selection(self) -> None:
         viewer, _ = self.require_image()
@@ -1698,6 +2033,14 @@ class Tiki(QMainWindow):
                     {'kind': 'too_large', 'label': 'Crop', 'viewer': viewer, 'layer': image, 'bytes': 0}
                 )
             self._trim_undo_stack()
+            for ly in targets:
+                meta_mod.bump_revision(ly)
+            self.record_human_event(
+                action='Crop',
+                mutated=True,
+                layers=[meta_mod.layer_ref(ly) for ly in targets],
+                extra={'window': getattr(viewer, 'title', None)},
+            )
         for ly in targets:
             ly.data = np.array(ops.crop_to_box(ly.data, box, rgb=bool(ly.rgb)))
             ly.metadata['modified'] = True
@@ -2927,6 +3270,7 @@ class Tiki(QMainWindow):
             self.status('Nothing to open')
 
     def closeEvent(self, event):
+        self.flush_paint_strokes()
         for w in list(self.profiles):
             if not w.close():
                 event.ignore()

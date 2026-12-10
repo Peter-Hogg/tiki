@@ -1034,7 +1034,13 @@ def match_units(layer, image) -> None:
 
 def apply(viewer, image, info: AxesInfo) -> None:
     """Store ``info`` on the layer and update scale, slider labels and scale bar."""
-    image.metadata['axes'] = info.to_dict()
+    from . import metadata as meta_mod
+
+    prev_axes = image.metadata.get('axes')
+    new_axes = info.to_dict()
+    image.metadata['axes'] = new_axes
+    if prev_axes is not None and prev_axes != new_axes:
+        meta_mod.bump_revision(image)
     old_tail = tuple(image.scale[-2:])
     image.scale = info.scale
     new_tail = tuple(info.scale[-2:])

@@ -113,6 +113,14 @@ class AgentActivityWindow(QMainWindow):
 
         layout.addLayout(bar)
 
+        self.repro_banner = QLabel('', self)
+        self.repro_banner.setStyleSheet(
+            'background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; '
+            'border-radius: 3px; padding: 4px 8px; font-size: 11px;'
+        )
+        self.repro_banner.setVisible(False)
+        layout.addWidget(self.repro_banner)
+
         # Vertical splitter: activity table on top, command/code audit pane on bottom
         splitter = QSplitter(Qt.Vertical, self)
 
@@ -187,6 +195,16 @@ class AgentActivityWindow(QMainWindow):
             self.mode_combo.blockSignals(True)
             self.mode_combo.setCurrentIndex(idx)
             self.mode_combo.blockSignals(False)
+
+        if b is not None and b.unrecorded_mutations:
+            n_unrec = len(b.unrecorded_mutations)
+            self.repro_banner.setText(
+                f'Warning: {n_unrec} unrecorded mutation(s) in live session '
+                '(not in Macro Recorder). Replace & verify the macro before relying on reproducibility.'
+            )
+            self.repro_banner.setVisible(True)
+        else:
+            self.repro_banner.setVisible(False)
 
     def reload(self) -> None:
         self.table.setRowCount(0)

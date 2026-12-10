@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import base64
 import copy
+import hashlib
 import hmac
 import inspect
 import io
@@ -51,8 +52,59 @@ SAFE_API_METHODS: tuple[str, ...] = (
     'measure_rows',
     'open',
     'save_tiff',
-    'run',
 )
+
+
+def _estimate_array_bytes(data: Any) -> int:
+    """Estimate array size in bytes without materializing lazy/dask arrays."""
+    shape = getattr(data, 'shape', None)
+    dtype = getattr(data, 'dtype', None)
+    if shape is not None and dtype is not None:
+        try:
+            itemsize = int(np.dtype(dtype).itemsize)
+            n = 1
+            for dim in shape:
+                n *= int(dim)
+            return max(0, n * itemsize)
+        except Exception:
+            pass
+    nbytes = getattr(data, 'nbytes', None)
+    if isinstance(nbytes, (int, np.integer)):
+        return int(nbytes)
+    return 0
+
+
+def _is_lazy_array(data: Any) -> bool:
+    """Return True for lazy / out-of-core arrays (e.g. dask, zarr, custom lazy wrappers)."""
+    if isinstance(data, np.ndarray):
+        return False
+    return bool(
+        callable(getattr(data, 'compute', None))
+        or hasattr(data, 'dask')
+        or hasattr(data, 'chunks')
+    )
+
+
+def _fmt_bytes(n: int) -> str:
+    val = float(max(0, n))
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if val < 1024.0 or unit == 'TB':
+            return f'{val:.1f} {unit}' if unit != 'B' else f'{int(val)} B'
+        val /= 1024.0
+    return f'{val:.1f} TB'
+
+
+def _diff_has_changes(diff: dict[str, Any] | None) -> bool:
+    if not diff:
+        return False
+    return bool(
+        diff.get('layers_added')
+        or diff.get('layers_removed')
+        or diff.get('windows_added')
+        or diff.get('windows_removed')
+        or diff.get('rois_delta')
+        or diff.get('results_rows_delta')
+    )
 
 
 class BridgeError(RuntimeError):
@@ -434,10 +486,26 @@ class AgentBridge:
         self._confirm_api = confirm_api
         self._ask_user = ask_user
         self._on_activity = on_activity
+        from .ledger import SessionLedger
+
         self.paused = False
         self._activity: deque[dict[str, Any]] = deque(maxlen=200)
+        self._ledger: SessionLedger = getattr(app, 'ledger', None) or SessionLedger()
+        self._unrecorded_mutations: list[dict[str, Any]] = []
+        self._verified_macro_hash: str | None = None
         self._activity_seq = 0
         self._checkpoints: dict[str, dict[str, Any]] = {}
+        self._checkpoint_dir: tempfile.TemporaryDirectory | None = None
+        mem_cfg = getattr(app, 'memory_settings', None)
+        self._checkpoint_max_bytes: int = (
+            int(mem_cfg.checkpoint_max_bytes) if mem_cfg is not None else 512 * (2**20)
+        )
+        self._checkpoint_max_count: int = (
+            int(mem_cfg.checkpoint_max_count) if mem_cfg is not None else 10
+        )
+        self._checkpoint_disk_spill_bytes: int = (
+            int(mem_cfg.checkpoint_disk_spill_bytes) if mem_cfg is not None else 64 * (2**20)
+        )
         self._server = None
         self._active_conns: set = set()
         self._pending: deque[tuple[Any, bytes]] = deque()
@@ -471,6 +539,98 @@ class AgentBridge:
     @property
     def activity_log(self) -> list[dict[str, Any]]:
         return list(self._activity)
+
+    @property
+    def ledger(self) -> list[dict[str, Any]]:
+        """Immutable append-only audit ledger for the entire session (human + agent)."""
+        return self._ledger.events
+
+    @property
+    def ledger_path(self) -> Path:
+        return self._ledger.path
+
+    @property
+    def unrecorded_mutations(self) -> list[dict[str, Any]]:
+        return list(self._unrecorded_mutations)
+
+    def _current_macro_text(self) -> str:
+        from . import macros
+
+        rec = self.app.recorder_window
+        return rec.code() if rec is not None else macros.MacroRecorderWindow.HEADER
+
+    def _macro_hash(self, text: str) -> str:
+        return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+    def _reproducibility_status(self) -> dict[str, Any]:
+        cur_hash = self._macro_hash(self._current_macro_text())
+        macro_verified = bool(self._verified_macro_hash is not None and self._verified_macro_hash == cur_hash)
+        n_unrec = len(self._unrecorded_mutations)
+        reproducible = bool(macro_verified and n_unrec == 0)
+        if n_unrec > 0:
+            warning: str | None = (
+                f'Live session contains {n_unrec} unrecorded mutation(s); '
+                'replace and verify the macro before reporting this workflow as reproducible.'
+            )
+        elif not macro_verified:
+            warning = 'Macro has not been verified yet (run tiki_macro(action="verify", run=True)).'
+        else:
+            warning = None
+        return {
+            'reproducible': reproducible,
+            'macro_verified': macro_verified,
+            'unrecorded_mutations': n_unrec,
+            'ledger_entries': len(self._ledger),
+            'ledger_path': str(self._ledger.path),
+            'warning': warning,
+        }
+
+    def checkpoint_usage(self) -> dict[str, Any]:
+        ram_bytes = sum(int(cp.get('ram_bytes', 0)) for cp in self._checkpoints.values())
+        disk_bytes = sum(int(cp.get('disk_bytes', 0)) for cp in self._checkpoints.values())
+        return {
+            'count': len(self._checkpoints),
+            'max_count': self._checkpoint_max_count,
+            'ram_bytes': ram_bytes,
+            'max_ram_bytes': self._checkpoint_max_bytes,
+            'disk_bytes': disk_bytes,
+            'disk_spill_bytes': self._checkpoint_disk_spill_bytes,
+        }
+
+    def _cleanup_checkpoint_entry(self, cp: dict[str, Any]) -> None:
+        for entry in cp.get('layers', ()):
+            p = entry.get('disk_path')
+            if p:
+                try:
+                    Path(p).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _evict_checkpoints(self, reserve_ram_bytes: int = 0) -> None:
+        while len(self._checkpoints) > self._checkpoint_max_count:
+            oldest = next(iter(self._checkpoints))
+            self._cleanup_checkpoint_entry(self._checkpoints.pop(oldest))
+        while self._checkpoints:
+            ram = sum(int(cp.get('ram_bytes', 0)) for cp in self._checkpoints.values())
+            if ram + reserve_ram_bytes <= self._checkpoint_max_bytes:
+                break
+            oldest = next(iter(self._checkpoints))
+            self._cleanup_checkpoint_entry(self._checkpoints.pop(oldest))
+
+    def apply_checkpoint_budget(
+        self,
+        *,
+        max_bytes: int | None = None,
+        max_count: int | None = None,
+        disk_spill_bytes: int | None = None,
+    ) -> None:
+        if max_bytes is not None:
+            self._checkpoint_max_bytes = max(1, int(max_bytes))
+        if max_count is not None:
+            self._checkpoint_max_count = max(1, int(max_count))
+        if disk_spill_bytes is not None:
+            self._checkpoint_disk_spill_bytes = max(0, int(disk_spill_bytes))
+        self._evict_checkpoints()
 
     @property
     def is_running(self) -> bool:
@@ -614,6 +774,15 @@ class AgentBridge:
             except OSError:
                 pass
             self._token_file = None
+        for cp in list(self._checkpoints.values()):
+            self._cleanup_checkpoint_entry(cp)
+        self._checkpoints.clear()
+        if self._checkpoint_dir is not None:
+            try:
+                self._checkpoint_dir.cleanup()
+            except OSError:
+                pass
+            self._checkpoint_dir = None
         try:
             from qtpy.QtNetwork import QLocalServer
 
@@ -770,6 +939,19 @@ class AgentBridge:
         except Exception:
             return f'{method}({params!r})'
 
+    def _active_layer_refs(self) -> list[dict[str, Any]]:
+        from . import metadata as meta_mod
+        from . import roi as roi_mod
+
+        active = self.app.windows.active
+        if active is None:
+            return []
+        return [
+            meta_mod.layer_ref(ly)
+            for ly in active.layers
+            if ly.name not in roi_mod.PREVIEW_NAMES
+        ]
+
     def _log_activity(
         self,
         method: str,
@@ -783,21 +965,51 @@ class AgentBridge:
     ) -> None:
         if method in ('ping', 'activity'):
             return
+        from .ledger import _sanitize_value
+
+        safe_params = _sanitize_value(params) if isinstance(params, dict) else {}
         self._activity_seq += 1
         entry = {
             'id': self._activity_seq,
             'timestamp': time.strftime('%H:%M:%S'),
             'client': self.connected_client or 'Agent',
             'method': method,
-            'summary': self._summarize_call(method, params),
-            'detail': self._format_call_detail(method, params),
+            'summary': self._summarize_call(method, safe_params),
+            'detail': self._format_call_detail(method, safe_params),
             'output': (output or '').strip() or None,
             'ok': ok,
             'error': error,
             'duration_ms': round(duration_ms, 1),
-            'diff': diff,
+            'diff': diff if ok else None,
         }
         self._activity.append(entry)
+        action_name = (
+            f"action:{params.get('method', '')}"
+            if method == 'action'
+            else method
+        )
+        mutated = bool(
+            ok
+            and (
+                _diff_has_changes(diff)
+                or (method == 'action' and params.get('method') in ('set_scale', 'save_tiff'))
+                or (method == 'results' and params.get('action') == 'clear')
+                or method == 'undo'
+            )
+        )
+        self._ledger.record(
+            actor=self.connected_client or 'Agent',
+            source='bridge',
+            action=action_name,
+            ok=ok,
+            mutated=mutated,
+            layers=self._active_layer_refs(),
+            params=params,
+            diff=diff if ok else None,
+            error=error,
+            duration_ms=duration_ms,
+            extra={'summary': entry['summary'], 'output': entry['output']},
+        )
         if self._on_activity is not None:
             try:
                 self._on_activity(entry)
@@ -827,10 +1039,15 @@ class AgentBridge:
         fn = handlers.get(method)
         if fn is None:
             raise ValueError(f'unknown method {method!r}; available: {sorted(handlers)}')
+        if hasattr(self.app, 'flush_paint_strokes'):
+            self.app.flush_paint_strokes()
         t0 = time.monotonic()
+        prev_flag = getattr(self.app, '_ledger_in_bridge_call', False)
+        self.app._ledger_in_bridge_call = True
         try:
             result = fn(**params)
         except Exception as exc:
+            self.app._ledger_in_bridge_call = prev_flag
             self._log_activity(
                 method,
                 params,
@@ -839,6 +1056,8 @@ class AgentBridge:
                 error=f'{type(exc).__name__}: {exc}',
             )
             raise
+        finally:
+            self.app._ledger_in_bridge_call = prev_flag
         self._log_activity(
             method,
             params,
@@ -868,8 +1087,13 @@ class AgentBridge:
         from napari.layers import Image, Labels, Points, Shapes
 
         from . import axes as axes_mod
+        from . import metadata as meta_mod
 
+        ident = meta_mod.ensure_identity(layer)
         info: dict[str, Any] = {
+            'layer_id': ident['layer_id'],
+            'revision': int(ident['revision']),
+            'manually_modified': bool(ident.get('manually_modified', False)),
             'name': layer.name,
             'type': type(layer).__name__,
             'visible': bool(layer.visible),
@@ -962,6 +1186,7 @@ class AgentBridge:
             'windows': windows,
             'rois': rois,
             'checkpoints': sorted(self._checkpoints.keys()),
+            'checkpoint_budget': self.checkpoint_usage(),
             'results': {
                 'columns': list(res.columns),
                 'units': dict(res.column_units),
@@ -973,6 +1198,7 @@ class AgentBridge:
                 'paused': bool(rec.paused) if rec is not None else False,
                 'lines': len(rec.code().splitlines()) if rec is not None else 0,
             },
+            'reproducibility': self._reproducibility_status(),
         }
         if include_commands:
             state['commands'] = sorted(self.app._actions.keys())
@@ -1192,6 +1418,15 @@ class AgentBridge:
             if not rec.paused:
                 rec.record_block(call_line, comment=comment)
                 recorded = True
+        if not recorded and (
+            _diff_has_changes(diff) or method_name not in ('measure', 'measure_rows')
+        ):
+            self._unrecorded_mutations.append({
+                'timestamp': time.strftime('%H:%M:%S'),
+                'kind': 'action',
+                'call': call_line,
+                'reason': 'record=False' if not record else 'recorder_paused',
+            })
 
         active = self.app.windows.active
         ret_summary = getattr(ret, 'name', None) or getattr(ret, 'title', None)
@@ -1206,6 +1441,7 @@ class AgentBridge:
             'diff': diff,
             'active_window': active.title if active is not None else None,
             'layers': after['layers'],
+            'reproducibility': self._reproducibility_status(),
         }
 
     def _handle_exec(
@@ -1244,16 +1480,163 @@ class AgentBridge:
 
         QApplication.processEvents()
         after = self._capture_state_marker()
+        diff = self._diff_state_markers(before, after)
+        if ok and not recorded and _diff_has_changes(diff):
+            self._unrecorded_mutations.append({
+                'timestamp': time.strftime('%H:%M:%S'),
+                'kind': 'exec',
+                'call': code.strip().splitlines()[0][:120],
+                'reason': 'record=False' if not record else 'recorder_paused',
+            })
         active = self.app.windows.active
         return {
             'ok': ok,
             'output': output,
             'recorded': recorded,
-            'diff': self._diff_state_markers(before, after),
+            'diff': diff,
             'active_window': active.title if active is not None else None,
             'windows': [v.title for v in self.app.windows.viewers],
             'layers': after['layers'],
+            'reproducibility': self._reproducibility_status(),
         }
+
+    def _ensure_checkpoint_dir(self) -> Path:
+        if self._checkpoint_dir is None:
+            self._checkpoint_dir = tempfile.TemporaryDirectory(prefix='tiki-checkpoints-')
+        return Path(self._checkpoint_dir.name)
+
+    def _snapshot_viewer_layers(
+        self,
+        viewer,
+        *,
+        layer_names: list[str] | None = None,
+        allow_disk_spill: bool = True,
+        ram_budget_remaining: int | None = None,
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """Serialize a viewer's layers, spilling large Image/Labels arrays to temporary .npy files."""
+        from napari.layers import Image, Labels, Points, Shapes
+
+        from . import roi as roi_mod
+
+        want = set(layer_names) if layer_names is not None else None
+        saved_layers: list[dict[str, Any]] = []
+        ram_bytes = 0
+        disk_bytes = 0
+
+        if want is not None:
+            existing = {ly.name for ly in viewer.layers if ly.name not in roi_mod.PREVIEW_NAMES}
+            missing = sorted(want - existing)
+            if missing:
+                raise KeyError(f'layer(s) not found in {viewer.title!r}: {missing}')
+
+        for ly in viewer.layers:
+            if ly.name in roi_mod.PREVIEW_NAMES:
+                continue
+            if want is not None and ly.name not in want:
+                continue
+            entry: dict[str, Any] = {
+                'type': type(ly).__name__,
+                'name': ly.name,
+                'visible': bool(ly.visible),
+                'opacity': float(ly.opacity),
+                'scale': tuple(float(s) for s in ly.scale),
+                'translate': tuple(float(t) for t in ly.translate),
+                'metadata': copy.deepcopy(dict(ly.metadata or {})),
+            }
+            if isinstance(ly, (Image, Labels)):
+                est = _estimate_array_bytes(ly.data)
+                if _is_lazy_array(ly.data) and est > self._checkpoint_max_bytes:
+                    raise MemoryError(
+                        f'Checkpoint requires materializing a {_fmt_bytes(est)} lazy array (layer {ly.name!r}). '
+                        f'Current checkpoint budget: {_fmt_bytes(self._checkpoint_max_bytes)}. '
+                        'Checkpoint not created; source data was not computed.'
+                    )
+                spill_by_size = est > self._checkpoint_disk_spill_bytes
+                spill_by_budget = (
+                    ram_budget_remaining is not None and (ram_bytes + est) > ram_budget_remaining
+                )
+                if allow_disk_spill and (spill_by_size or spill_by_budget):
+                    spill_dir = self._ensure_checkpoint_dir()
+                    npy_path = spill_dir / f'cp_{secrets.token_hex(8)}.npy'
+                    arr = np.asarray(ly.data)
+                    np.save(npy_path, arr)
+                    actual = int(arr.nbytes)
+                    entry['storage'] = 'disk'
+                    entry['disk_path'] = str(npy_path)
+                    entry['bytes'] = actual
+                    disk_bytes += actual
+                else:
+                    arr = np.array(ly.data, copy=True)
+                    actual = int(arr.nbytes)
+                    entry['storage'] = 'memory'
+                    entry['data'] = arr
+                    entry['bytes'] = actual
+                    ram_bytes += actual
+                if isinstance(ly, Image):
+                    entry['contrast_limits'] = tuple(float(x) for x in ly.contrast_limits)
+                    entry['colormap'] = getattr(ly.colormap, 'name', str(ly.colormap))
+                    entry['rgb'] = bool(ly.rgb)
+            elif isinstance(ly, (Shapes, Points)):
+                entry['storage'] = 'memory'
+                entry['data'] = copy.deepcopy(ly.data)
+                entry['bytes'] = 0
+                if isinstance(ly, Shapes):
+                    entry['shape_type'] = list(ly.shape_type)
+            saved_layers.append(entry)
+        return saved_layers, ram_bytes, disk_bytes
+
+    def _restore_viewer_layers(
+        self,
+        viewer,
+        entries: list[dict[str, Any]],
+        *,
+        partial: bool = False,
+    ) -> None:
+        from . import roi as roi_mod
+
+        if partial:
+            replace_names = {entry['name'] for entry in entries}
+            for ly in list(viewer.layers):
+                if ly.name in replace_names and ly.name not in roi_mod.PREVIEW_NAMES:
+                    viewer.layers.remove(ly)
+        else:
+            for ly in list(viewer.layers):
+                if ly.name not in roi_mod.PREVIEW_NAMES:
+                    viewer.layers.remove(ly)
+
+        for entry in entries:
+            kind = entry['type']
+            common = {
+                'name': entry['name'],
+                'visible': entry['visible'],
+                'opacity': entry['opacity'],
+                'scale': entry['scale'],
+                'translate': entry['translate'],
+                'metadata': copy.deepcopy(entry['metadata']),
+            }
+            if kind in ('Image', 'Labels'):
+                if entry.get('storage') == 'disk':
+                    arr = np.load(entry['disk_path'], allow_pickle=False)
+                else:
+                    arr = np.array(entry['data'], copy=True)
+                if kind == 'Image':
+                    viewer.add_image(
+                        arr,
+                        contrast_limits=entry['contrast_limits'],
+                        colormap=entry['colormap'],
+                        rgb=entry['rgb'],
+                        **common,
+                    )
+                else:
+                    viewer.add_labels(arr, **common)
+            elif kind == 'Points':
+                viewer.add_points(copy.deepcopy(entry['data']), **common)
+            elif kind == 'Shapes':
+                viewer.add_shapes(
+                    copy.deepcopy(entry['data']),
+                    shape_type=entry.get('shape_type', 'polygon'),
+                    **common,
+                )
 
     def _handle_macro(
         self,
@@ -1261,7 +1644,10 @@ class AgentBridge:
         code: str | None = None,
         path: str | None = None,
         run: bool = False,
+        restore: bool = True,
     ) -> dict[str, Any]:
+        from qtpy.QtWidgets import QApplication
+
         from . import macros
 
         action = str(action).lower()
@@ -1271,6 +1657,7 @@ class AgentBridge:
                 'open': rec is not None and rec.isVisible(),
                 'paused': bool(rec.paused) if rec is not None else False,
                 'code': rec.code() if rec is not None else macros.MacroRecorderWindow.HEADER,
+                'reproducibility': self._reproducibility_status(),
             }
         if action == 'verify':
             rec = self.app.recorder_window
@@ -1307,19 +1694,76 @@ class AgentBridge:
             if run:
                 self._require_permission('exec', text)
                 before = self._capture_state_marker()
-                ok, output, _ = macros.run_code(
-                    self.app,
-                    text,
-                    filename='<macro-verify>',
-                    namespace={},
-                    pause_recorder=True,
+                # Snapshot live session so fresh-namespace verification can restore it cleanly.
+                snap_viewers: list[tuple[Any, list[dict[str, Any]]]] = []
+                orig_viewers = list(self.app.windows.viewers)
+                orig_active = self.app.windows.active
+                orig_rois = (
+                    copy.deepcopy(list(self.app.roi_manager.rois))
+                    if self.app.roi_manager is not None
+                    else []
                 )
-                after = self._capture_state_marker()
+                orig_results = copy.deepcopy(list(self.app.results.rows))
+                if restore:
+                    for v in orig_viewers:
+                        layers_snap, _, _ = self._snapshot_viewer_layers(
+                            v,
+                            allow_disk_spill=True,
+                            ram_budget_remaining=self._checkpoint_max_bytes,
+                        )
+                        snap_viewers.append((v, layers_snap))
+                try:
+                    ok, output, _ = macros.run_code(
+                        self.app,
+                        text,
+                        filename='<macro-verify>',
+                        namespace={},
+                        pause_recorder=True,
+                    )
+                    QApplication.processEvents()
+                    after = self._capture_state_marker()
+                finally:
+                    if restore:
+                        orig_set = set(orig_viewers)
+                        for v in list(self.app.windows.viewers):
+                            if v not in orig_set:
+                                try:
+                                    v.close()
+                                except Exception:
+                                    pass
+                        for v, layers_snap in snap_viewers:
+                            if v in self.app.windows.viewers:
+                                self._restore_viewer_layers(v, layers_snap, partial=False)
+                                self.app.reapply_tool(v)
+                            self._cleanup_checkpoint_entry({'layers': layers_snap})
+                        if self.app.roi_manager is not None:
+                            self.app.roi_manager.clear()
+                            if orig_rois:
+                                self.app.roi_manager.add(copy.deepcopy(orig_rois))
+                        self.app.results.clear()
+                        if orig_results:
+                            self.app.results.add_rows(copy.deepcopy(orig_results))
+                        if orig_active is not None and orig_active in self.app.windows.viewers:
+                            self.app.windows.activate(orig_active)
+                        QApplication.processEvents()
                 res['ran'] = True
                 res['ok'] = ok
                 res['output'] = output
                 res['diff'] = self._diff_state_markers(before, after)
                 res['valid'] = bool(ok and len(unknown) == 0)
+                res['execution_mode'] = 'fresh_namespace_restored' if restore else 'fresh_namespace_live'
+                res['restored'] = bool(restore)
+                res['note'] = (
+                    'Executed in a fresh Python namespace against the live TIKI session'
+                    + (' and restored windows, layers, ROIs, and Results afterward.' if restore else '.')
+                    + ' Filesystem side effects (such as save_tiff) are not sandboxed.'
+                )
+                if res['valid']:
+                    verified_hash = self._macro_hash(text)
+                    self._verified_macro_hash = verified_hash
+                    if verified_hash == self._macro_hash(self._current_macro_text()):
+                        self._unrecorded_mutations.clear()
+                res['reproducibility'] = self._reproducibility_status()
             return res
 
         self._require_not_paused(f'macro({action})')
@@ -1402,12 +1846,11 @@ class AgentBridge:
         action: str = 'list',
         name: str | None = None,
         window: str | int | None = None,
+        layers: list[str] | None = None,
     ) -> dict[str, Any]:
         """Save/restore named snapshots of layers, ROIs, and Results for branch-and-compare."""
-        from napari.layers import Image, Labels, Points, Shapes
         from qtpy.QtWidgets import QApplication
 
-        from . import roi as roi_mod
         from .macros import MacroAPI
 
         act = str(action).lower()
@@ -1418,11 +1861,15 @@ class AgentBridge:
                         'name': k,
                         'window': v['window'],
                         'layers': [ly['name'] for ly in v['layers']],
+                        'partial': bool(v.get('partial', False)),
+                        'ram_bytes': int(v.get('ram_bytes', 0)),
+                        'disk_bytes': int(v.get('disk_bytes', 0)),
                         'roi_count': len(v['rois']),
                         'results_rows': len(v['results_rows']),
                     }
                     for k, v in self._checkpoints.items()
-                ]
+                ],
+                'budget': self.checkpoint_usage(),
             }
 
         if not name or not str(name).strip():
@@ -1430,37 +1877,28 @@ class AgentBridge:
         key = str(name).strip()
 
         if act == 'delete':
-            removed = self._checkpoints.pop(key, None) is not None
-            return {'deleted': removed, 'name': key}
+            old = self._checkpoints.pop(key, None)
+            if old is not None:
+                self._cleanup_checkpoint_entry(old)
+            return {'deleted': old is not None, 'name': key, 'budget': self.checkpoint_usage()}
 
         if act == 'save':
             api = MacroAPI(self.app)
             viewer = api.viewer(window)
-            saved_layers: list[dict[str, Any]] = []
-            for ly in viewer.layers:
-                if ly.name in roi_mod.PREVIEW_NAMES:
-                    continue
-                entry: dict[str, Any] = {
-                    'type': type(ly).__name__,
-                    'name': ly.name,
-                    'visible': bool(ly.visible),
-                    'opacity': float(ly.opacity),
-                    'scale': tuple(float(s) for s in ly.scale),
-                    'translate': tuple(float(t) for t in ly.translate),
-                    'metadata': copy.deepcopy(dict(ly.metadata or {})),
-                }
-                if isinstance(ly, Image):
-                    entry['data'] = np.array(ly.data, copy=True)
-                    entry['contrast_limits'] = tuple(float(x) for x in ly.contrast_limits)
-                    entry['colormap'] = getattr(ly.colormap, 'name', str(ly.colormap))
-                    entry['rgb'] = bool(ly.rgb)
-                elif isinstance(ly, Labels):
-                    entry['data'] = np.array(ly.data, copy=True)
-                elif isinstance(ly, (Shapes, Points)):
-                    entry['data'] = copy.deepcopy(ly.data)
-                    if isinstance(ly, Shapes):
-                        entry['shape_type'] = list(ly.shape_type)
-                saved_layers.append(entry)
+            layer_filter = [str(n) for n in layers] if layers is not None else None
+
+            # Estimate bytes before allocating copies so we can evict or spill cleanly.
+            existing_cp = self._checkpoints.get(key)
+            existing_ram = int(existing_cp.get('ram_bytes', 0)) if existing_cp else 0
+            used_ram = sum(int(cp.get('ram_bytes', 0)) for cp in self._checkpoints.values()) - existing_ram
+            ram_budget_remaining = max(0, self._checkpoint_max_bytes - used_ram)
+
+            saved_layers, ram_bytes, disk_bytes = self._snapshot_viewer_layers(
+                viewer,
+                layer_names=layer_filter,
+                allow_disk_spill=True,
+                ram_budget_remaining=ram_budget_remaining,
+            )
 
             rois = (
                 copy.deepcopy(list(self.app.roi_manager.rois))
@@ -1468,23 +1906,40 @@ class AgentBridge:
                 else []
             )
             results_rows = copy.deepcopy(list(self.app.results.rows))
-            # Cap at 10 checkpoints (evict oldest)
-            if key not in self._checkpoints and len(self._checkpoints) >= 10:
+
+            if existing_cp is not None:
+                self._cleanup_checkpoint_entry(self._checkpoints.pop(key))
+            # Make room for the new checkpoint under count and RAM budgets
+            while len(self._checkpoints) >= self._checkpoint_max_count:
                 oldest = next(iter(self._checkpoints))
-                del self._checkpoints[oldest]
+                self._cleanup_checkpoint_entry(self._checkpoints.pop(oldest))
+            self._evict_checkpoints(reserve_ram_bytes=ram_bytes)
+
             self._checkpoints[key] = {
                 'window': viewer.title,
                 'layers': saved_layers,
+                'partial': layer_filter is not None,
+                'ram_bytes': ram_bytes,
+                'disk_bytes': disk_bytes,
                 'rois': rois,
                 'results_rows': results_rows,
             }
+            storage = (
+                'disk' if disk_bytes > 0 and ram_bytes == 0
+                else ('mixed' if disk_bytes > 0 and ram_bytes > 0 else 'memory')
+            )
             return {
                 'saved': True,
                 'name': key,
                 'window': viewer.title,
                 'layers': [ly['name'] for ly in saved_layers],
+                'partial': layer_filter is not None,
+                'storage': storage,
+                'ram_bytes': ram_bytes,
+                'disk_bytes': disk_bytes,
                 'roi_count': len(rois),
                 'results_rows': len(results_rows),
+                'budget': self.checkpoint_usage(),
             }
 
         if act == 'restore':
@@ -1494,44 +1949,15 @@ class AgentBridge:
                 raise KeyError(f'no checkpoint named {key!r}; available: {sorted(self._checkpoints)}')
             api = MacroAPI(self.app)
             viewer = api.viewer(window if window is not None else cp['window'])
-            for ly in list(viewer.layers):
-                if ly.name not in roi_mod.PREVIEW_NAMES:
-                    viewer.layers.remove(ly)
-            for entry in cp['layers']:
-                kind = entry['type']
-                common = {
-                    'name': entry['name'],
-                    'visible': entry['visible'],
-                    'opacity': entry['opacity'],
-                    'scale': entry['scale'],
-                    'translate': entry['translate'],
-                    'metadata': copy.deepcopy(entry['metadata']),
-                }
-                if kind == 'Image':
-                    viewer.add_image(
-                        np.array(entry['data'], copy=True),
-                        contrast_limits=entry['contrast_limits'],
-                        colormap=entry['colormap'],
-                        rgb=entry['rgb'],
-                        **common,
-                    )
-                elif kind == 'Labels':
-                    viewer.add_labels(np.array(entry['data'], copy=True), **common)
-                elif kind == 'Points':
-                    viewer.add_points(copy.deepcopy(entry['data']), **common)
-                elif kind == 'Shapes':
-                    viewer.add_shapes(
-                        copy.deepcopy(entry['data']),
-                        shape_type=entry.get('shape_type', 'polygon'),
-                        **common,
-                    )
-            if self.app.roi_manager is not None:
-                self.app.roi_manager.clear()
-                if cp['rois']:
-                    self.app.roi_manager.add(copy.deepcopy(cp['rois']))
-            self.app.results.clear()
-            if cp['results_rows']:
-                self.app.results.add_rows(copy.deepcopy(cp['results_rows']))
+            self._restore_viewer_layers(viewer, cp['layers'], partial=bool(cp.get('partial', False)))
+            if not cp.get('partial', False):
+                if self.app.roi_manager is not None:
+                    self.app.roi_manager.clear()
+                    if cp['rois']:
+                        self.app.roi_manager.add(copy.deepcopy(cp['rois']))
+                self.app.results.clear()
+                if cp['results_rows']:
+                    self.app.results.add_rows(copy.deepcopy(cp['results_rows']))
             self.app.reapply_tool(viewer)
             QApplication.processEvents()
             return {
@@ -1539,6 +1965,7 @@ class AgentBridge:
                 'name': key,
                 'window': viewer.title,
                 'layers': [ly['name'] for ly in cp['layers']],
+                'partial': bool(cp.get('partial', False)),
                 'roi_count': len(cp['rois']),
                 'results_rows': len(cp['results_rows']),
             }
@@ -1645,15 +2072,37 @@ class AgentBridge:
             'layers': [ly.name for ly in active.layers] if active is not None else [],
         }
 
-    def _handle_activity(self, action: str = 'get', limit: int = 50) -> dict[str, Any]:
+    def _handle_activity(
+        self,
+        action: str = 'get',
+        limit: int = 50,
+        include_ledger: bool = False,
+    ) -> dict[str, Any]:
         act = str(action).lower()
         if act == 'clear':
+            # Only clears the visible activity buffer; the session ledger remains immutable.
             self._activity.clear()
-            return {'cleared': True, 'count': 0}
+            return {
+                'cleared': True,
+                'count': 0,
+                'ledger_count': len(self._ledger),
+                'reproducibility': self._reproducibility_status(),
+            }
         if act != 'get':
             raise ValueError(f'unknown activity action {action!r}')
-        entries = list(self._activity)[-max(1, int(limit)):]
-        return {'count': len(self._activity), 'entries': entries}
+        n = max(1, int(limit))
+        entries = list(self._activity)[-n:]
+        res: dict[str, Any] = {
+            'count': len(self._activity),
+            'ledger_count': len(self._ledger),
+            'entries': entries,
+            'reproducibility': self._reproducibility_status(),
+        }
+        if include_ledger:
+            res['ledger'] = self._ledger.events[-n:]
+            res['ledger_path'] = str(self._ledger.path)
+            res['unrecorded_mutations'] = list(self._unrecorded_mutations)
+        return res
 
 
 # ------------------------------------------------------------------ client

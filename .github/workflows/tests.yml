@@ -36,3 +36,28 @@ jobs:
           XDG_CACHE_HOME: /tmp/tiki-cache
           XDG_CONFIG_HOME: /tmp/tiki-config
         run: xvfb-run -a --server-args="-screen 0 1280x1024x24" python -m pytest -q
+
+  desktop-smoke:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        python-version: ["3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install TIKI
+        run: python -m pip install -e ".[test]"
+      - name: Run desktop smoke tests (startup, sample, bridge auth/permissions, TIFF save)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          TIKI_CONFIG_DIR: ${{ runner.temp }}/tiki-config
+        run: >-
+          python -m pytest -q
+          tests/test_bridge.py
+          tests/test_smoke.py::test_smoke_import_all_modules
+          tests/test_smoke.py::test_save_tiff_edge_cases

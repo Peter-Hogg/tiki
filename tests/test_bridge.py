@@ -508,3 +508,343 @@ def test_mcp_resources_prompts_and_new_tools(tiki_app, qtbot):
         {'jsonrpc': '2.0', 'id': 7, 'method': 'prompts/get', 'params': {'name': 'segment_and_measure', 'arguments': {'target': 'nuclei'}}}
     )
     assert 'nuclei' in pget['result']['messages'][0]['content']['text']
+
+
+def test_api_tier_cannot_escalate_via_run_command(tiki_app):
+    """P0 regression: API-tier agents must not be able to toggle Python exec via tiki.run."""
+    assert 'run' not in bridge.SAFE_API_METHODS
+    _open_sample_image(tiki_app)
+    b = tiki_app.start_agent_bridge(
+        name=f'tiki-test-{uuid.uuid4().hex[:8]}',
+        permission_mode='api',
+    )
+    with pytest.raises(ValueError, match='not in SAFE_API_METHODS'):
+        b.handle('action', {
+            'method': 'run',
+            'params': {'command': 'Plugins>Allow Agent Python Execution'},
+        })
+    assert b.permission_mode == 'api'
+    assert b.allow_exec is False
+    b._confirm_exec = lambda _c, _code: False
+    with pytest.raises(PermissionError):
+        b.handle('exec', {'code': '1 + 1'})
+
+
+def test_macro_verify_restores_live_session(tiki_app):
+    """P1 regression: macro verify(run=True) must not mutate the live session by default."""
+    _open_sample_image(tiki_app)
+    tiki_app.results.add_row({'Label': 'baseline', 'Area': 42.0})
+    b = tiki_app.start_agent_bridge(
+        name=f'tiki-test-{uuid.uuid4().hex[:8]}',
+        permission_mode='exec',
+    )
+    before_layers = [ly.name for ly in tiki_app.windows.active.layers]
+    res = b.handle('macro', {
+        'action': 'verify',
+        'code': 'tiki.threshold(200, 2000, split=True)\ntiki.measure()\n',
+        'run': True,
+    })
+    assert res['valid'] is True
+    assert res['ran'] is True
+    assert res['ok'] is True
+    assert res['restored'] is True
+    assert res['execution_mode'] == 'fresh_namespace_restored'
+    assert res['diff']['layers_added']
+    assert res['diff']['results_rows_delta'] > 0
+    # Live session is untouched after verification
+    assert [ly.name for ly in tiki_app.windows.active.layers] == before_layers
+    assert len(tiki_app.results.rows) == 1
+    assert tiki_app.results.rows[0]['Label'] == 'baseline'
+
+
+def test_checkpoint_budget_selective_layers_disk_spill_and_settings(tiki_app, tmp_path, monkeypatch):
+    """P1: MemorySettings persistence, checkpoint RAM budget, disk spill, and selective-layer checkpoints."""
+    from pathlib import Path
+    from tiki import settings as settings_mod
+
+    monkeypatch.setenv('TIKI_CONFIG_DIR', str(tmp_path))
+    cfg = settings_mod.MemorySettings(
+        undo_max_mb=128,
+        undo_max_steps=5,
+        checkpoint_max_mb=64,
+        checkpoint_max_count=3,
+        checkpoint_disk_spill_mb=0,  # force disk spill for all arrays
+    )
+    tiki_app.apply_memory_settings(cfg, persist=True)
+    reloaded = settings_mod.load()
+    assert reloaded.undo_max_mb == 128
+    assert reloaded.undo_max_steps == 5
+    assert reloaded.checkpoint_max_mb == 64
+    assert reloaded.checkpoint_disk_spill_mb == 0
+    assert tiki_app.UNDO_MAX == 5
+    assert tiki_app.UNDO_MAX_BYTES == 128 * (2**20)
+    assert 'Options>Memory / Limits…' in tiki_app._actions
+
+    _open_sample_image(tiki_app)
+    b = tiki_app.start_agent_bridge(
+        name=f'tiki-test-{uuid.uuid4().hex[:8]}',
+        permission_mode='exec',
+    )
+    # 1. Disk-spilled full checkpoint
+    cp = b.handle('checkpoint', {'action': 'save', 'name': 'spilled'})
+    assert cp['saved'] is True
+    assert cp['storage'] == 'disk'
+    assert cp['ram_bytes'] == 0
+    assert cp['disk_bytes'] > 0
+    disk_path = Path(b._checkpoints['spilled']['layers'][0]['disk_path'])
+    assert disk_path.exists()
+
+    # Mutate and restore from disk-backed checkpoint
+    b.handle('exec', {'code': 'tiki.threshold(200, 2000, split=True)', 'record': False})
+    assert len(tiki_app.windows.active.layers) == 2
+    b.handle('checkpoint', {'action': 'restore', 'name': 'spilled'})
+    assert [ly.name for ly in tiki_app.windows.active.layers] == ['cells.tif']
+
+    # 2. Selective-layer checkpoint preserves unrelated layers on restore
+    b.handle('exec', {'code': 'tiki.threshold(200, 2000, split=True)', 'record': False})
+    lbl_name = [ly.name for ly in tiki_app.windows.active.layers if ly.name != 'cells.tif'][0]
+    part = b.handle('checkpoint', {'action': 'save', 'name': 'only_img', 'layers': ['cells.tif']})
+    assert part['partial'] is True
+    assert part['layers'] == ['cells.tif']
+    b.handle('checkpoint', {'action': 'restore', 'name': 'only_img'})
+    names_after = {ly.name for ly in tiki_app.windows.active.layers}
+    assert 'cells.tif' in names_after and lbl_name in names_after
+
+    # 3. Deleting checkpoint cleans up its temp .npy file
+    b.handle('checkpoint', {'action': 'delete', 'name': 'spilled'})
+    assert not disk_path.exists()
+
+    # 4. Tight RAM budget evicts oldest in-memory checkpoints when spill threshold is high
+    b.apply_checkpoint_budget(max_bytes=10_000, max_count=10, disk_spill_bytes=100_000)
+    b.handle('checkpoint', {'action': 'save', 'name': 'c1', 'layers': ['cells.tif']})
+    b.handle('checkpoint', {'action': 'save', 'name': 'c2', 'layers': ['cells.tif']})
+    assert 'c2' in b._checkpoints
+    assert b.checkpoint_usage()['ram_bytes'] <= 10_000
+
+
+def test_reproducibility_tracking_and_immutable_ledger(tiki_app):
+    """P1: Unrecorded mutations are warned, ledger is immutable, and reproducible requires verified macro."""
+    _open_sample_image(tiki_app)
+    b = tiki_app.start_agent_bridge(
+        name=f'tiki-test-{uuid.uuid4().hex[:8]}',
+        permission_mode='exec',
+    )
+
+    # Unrecorded mutation flags reproducibility warning
+    r = b.handle('exec', {'code': 'tiki.threshold(200, 2000, split=True)', 'record': False})
+    assert r['reproducibility']['reproducible'] is False
+    assert r['reproducibility']['unrecorded_mutations'] == 1
+    assert r['reproducibility']['warning']
+
+    # Clearing visible activity log does NOT erase the immutable ledger
+    cleared = b.handle('activity', {'action': 'clear'})
+    assert cleared['count'] == 0
+    assert cleared['ledger_count'] >= 1
+    act = b.handle('activity', {'action': 'get', 'include_ledger': True})
+    assert act['count'] == 0
+    assert len(act['ledger']) >= 1
+    assert len(act['unrecorded_mutations']) == 1
+
+    # Replacing macro alone does NOT mark it reproducible until verified
+    clean_code = 'tiki.threshold(200, 2000, split=True)\n'
+    b.handle('macro', {'action': 'replace', 'code': clean_code})
+    st = b.handle('state')
+    assert st['reproducibility']['reproducible'] is False
+
+    # Verifying the recorder macro marks workflow reproducible and clears unrecorded warning
+    ver = b.handle('macro', {'action': 'verify', 'run': True})
+    assert ver['valid'] is True
+    assert ver['reproducibility']['reproducible'] is True
+    assert ver['reproducibility']['macro_verified'] is True
+    assert ver['reproducibility']['unrecorded_mutations'] == 0
+    assert ver['reproducibility']['warning'] is None
+
+
+def test_mcp_protocol_version_negotiation():
+    """P2: MCP initialize negotiates supported versions instead of echoing arbitrary strings."""
+    # Supported version is accepted as-is
+    for ver in mcp_server.SUPPORTED_PROTOCOL_VERSIONS:
+        resp = mcp_server.handle_jsonrpc_message({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'initialize',
+            'params': {'protocolVersion': ver},
+        })
+        assert resp['result']['protocolVersion'] == ver
+
+    # Unsupported version is NOT echoed; server returns a supported version
+    bad = mcp_server.handle_jsonrpc_message({
+        'jsonrpc': '2.0',
+        'id': 2,
+        'method': 'initialize',
+        'params': {'protocolVersion': '1999-01-01'},
+    })
+    assert bad['result']['protocolVersion'] != '1999-01-01'
+    assert bad['result']['protocolVersion'] in mcp_server.SUPPORTED_PROTOCOL_VERSIONS
+
+    # Missing version falls back to DEFAULT_PROTOCOL_VERSION
+    missing = mcp_server.handle_jsonrpc_message({
+        'jsonrpc': '2.0',
+        'id': 3,
+        'method': 'initialize',
+        'params': {},
+    })
+    assert missing['result']['protocolVersion'] == mcp_server.DEFAULT_PROTOCOL_VERSION
+
+
+def test_checkpoint_refuses_oversized_lazy_array_without_computing(tiki_app):
+    """Step 1: Oversized lazy/dask arrays must be refused before any materialization."""
+    _open_sample_image(tiki_app)
+    b = tiki_app.start_agent_bridge(
+        name=f'tiki-test-{uuid.uuid4().hex[:8]}',
+        permission_mode='exec',
+    )
+    b.apply_checkpoint_budget(max_bytes=32 * (2**20), max_count=5, disk_spill_bytes=8 * (2**20))
+
+    computed = {'called': False}
+
+    class _FakeLazyArray:
+        shape = (100, 1024, 1024)  # 200 MB of uint16 (> 32 MB budget)
+        dtype = np.dtype('uint16')
+        ndim = 3
+        chunks = (1, 1024, 1024)
+
+        def compute(self):
+            computed['called'] = True
+            raise AssertionError('lazy array must not be materialized')
+
+        def __array__(self, dtype=None):
+            computed['called'] = True
+            raise AssertionError('lazy array must not be materialized via np.asarray')
+
+    # Monkeypatch layer._data directly so napari does not touch the fake array during setup
+    ly = tiki_app.windows.active.layers[0]
+    orig_data = ly._data
+    ly._data = _FakeLazyArray()
+    try:
+        with pytest.raises(MemoryError, match='source data was not computed'):
+            b.handle('checkpoint', {'action': 'save', 'name': 'huge_lazy'})
+        assert computed['called'] is False
+        assert 'huge_lazy' not in b._checkpoints
+    finally:
+        ly._data = orig_data
+
+
+def test_ledger_persistence_crash_recovery_and_redaction(tiki_app, tmp_path, monkeypatch):
+    """Step 1: JSONL ledger persists with 0600 perms, redacts secrets, survives UI clear & partial crash lines."""
+    import os
+    from tiki import ledger as ledger_mod
+
+    monkeypatch.setenv('TIKI_CONFIG_DIR', str(tmp_path))
+    tiki_app.ledger = ledger_mod.SessionLedger()
+    _open_sample_image(tiki_app)
+    b = tiki_app.start_agent_bridge(
+        name=f'tiki-test-{uuid.uuid4().hex[:8]}',
+        permission_mode='exec',
+    )
+
+    # 1. Successful agent action + failed agent action (failed must not claim mutation)
+    b.handle('exec', {'code': 'tiki.threshold(200, 2000, split=True)', 'record': False})
+    b.handle('exec', {'code': '1 / 0', 'record': False})
+    with pytest.raises(ValueError):
+        b.handle('action', {'method': 'run', 'params': {'command': 'Quit', 'token': 'super-secret-token'}})
+
+    # 2. UI Clear empties activity buffer, NOT the JSONL provenance ledger
+    win = tiki_app.show_agent_activity()
+    win._on_clear()
+    win.close()
+    assert len(b.activity_log) == 0
+    assert len(b.ledger) >= 3
+
+    # 3. Verify JSONL on disk: user-only permissions, no secrets, monotonic seq, failed actions accurate
+    lpath = b.ledger_path
+    assert lpath.exists()
+    if os.name == 'posix':
+        assert (lpath.stat().st_mode & 0o777) == 0o600
+    raw_text = lpath.read_text(encoding='utf-8')
+    assert 'super-secret-token' not in raw_text
+
+    # 4. Simulate a crash leaving a truncated final JSONL line
+    with lpath.open('a', encoding='utf-8') as fh:
+        fh.write('{"seq": 999, "truncated_by_crash": ')
+
+    events, skipped = ledger_mod.read_jsonl(lpath)
+    assert skipped == 1
+    assert len(events) == len(b.ledger)
+    seqs = [e['seq'] for e in events]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+
+    failed = [e for e in events if not e['ok']]
+    assert len(failed) >= 2
+    assert all(e['mutated'] is False for e in failed)
+
+
+def test_human_mutations_coalesced_paint_and_revision_semantics(tiki_app, tmp_path, monkeypatch):
+    """Step 1: Stable layer_id across renames, revision semantics, human crop/scale/coalesced paint events."""
+    from tiki import ledger as ledger_mod
+    from tiki import metadata as meta_mod
+    from tiki.macros import MacroAPI
+
+    monkeypatch.setenv('TIKI_CONFIG_DIR', str(tmp_path))
+    tiki_app.ledger = ledger_mod.SessionLedger()
+    _open_sample_image(tiki_app)
+    viewer = tiki_app.windows.active
+    img_ly = viewer.layers[0]
+
+    lid = meta_mod.get_layer_id(img_ly)
+    assert meta_mod.get_revision(img_ly) == 0
+
+    # Visual-only changes must NOT bump revision or change layer_id
+    img_ly.name = 'renamed_cells'
+    img_ly.visible = False
+    img_ly.visible = True
+    img_ly.opacity = 0.5
+    img_ly.contrast_limits = (10.0, 800.0)
+    viewer.camera.zoom = 2.0
+    assert meta_mod.get_layer_id(img_ly) == lid
+    assert meta_mod.get_revision(img_ly) == 0
+
+    # 1. Human scale change bumps revision and records ledger event with stable layer_id
+    MacroAPI(tiki_app).set_scale(0.5, 0.5, unit='µm')
+    assert meta_mod.get_layer_id(img_ly) == lid
+    assert meta_mod.get_revision(img_ly) == 1
+    scale_events = [e for e in tiki_app.ledger.events if e['action'] == 'Set Scale']
+    assert len(scale_events) == 1
+    assert scale_events[0]['actor'] == 'human'
+    assert scale_events[0]['layers'][0]['layer_id'] == lid
+
+    # 2. Human crop bumps revision and records ledger event with same layer_id
+    tiki_app._roi(viewer).add(np.array([[10, 10], [10, 40], [40, 40], [40, 10]]), shape_type='rectangle')
+    tiki_app.crop()
+    assert meta_mod.get_layer_id(img_ly) == lid
+    assert meta_mod.get_revision(img_ly) == 2
+    crop_events = [e for e in tiki_app.ledger.events if e['action'] == 'Crop']
+    assert len(crop_events) == 1
+    assert crop_events[0]['layers'][0]['layer_id'] == lid
+
+    # 3. Coalesced Labels paint stroke: multiple paint steps -> ONE ledger event + manually_modified=True
+    lbl_ly = viewer.add_labels(np.zeros((30, 30), dtype=np.int32), name='masks')
+    lbl_id = meta_mod.get_layer_id(lbl_ly)
+    assert meta_mod.get_revision(lbl_ly) == 0
+    assert meta_mod.is_manually_modified(lbl_ly) is False
+
+    lbl_ly.brush_size = 3
+    lbl_ly.paint((10, 10), 1)
+    lbl_ly.paint((10, 12), 1)
+    lbl_ly.paint((10, 14), 1)
+    tiki_app.flush_paint_strokes()
+
+    assert meta_mod.get_layer_id(lbl_ly) == lbl_id
+    assert meta_mod.get_revision(lbl_ly) == 1
+    assert meta_mod.is_manually_modified(lbl_ly) is True
+    paint_events = [e for e in tiki_app.ledger.events if e['action'] == 'label_paint']
+    assert len(paint_events) == 1
+    pe = paint_events[0]
+    assert pe['actor'] == 'human'
+    assert pe['mutated'] is True
+    assert pe['layers'][0]['layer_id'] == lbl_id
+    assert pe['revision_before'] == 0 and pe['revision_after'] == 1
+    assert pe['label_value'] == 1
+    assert pe['changed_pixels'] > 0
+    assert pe['before_hash'] != pe['after_hash']
+    assert len(pe['bbox']) == 2

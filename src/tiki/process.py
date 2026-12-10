@@ -570,6 +570,14 @@ def set_scale_dialog(tiki):
         ly_info.source, ly_info.confident = 'set by you', True
         axes_mod.apply(v, ly, ly_info)
         v.reset_view()
+    from . import metadata as meta_mod
+
+    tiki.record_human_event(
+        action='Set Scale',
+        mutated=True,
+        layers=[meta_mod.layer_ref(ly) for _v, ly in targets],
+        params={'step_x': sx_step, 'step_y': sy_step, 'unit': u_txt, 'global_scale': global_box.isChecked()},
+    )
     tiki.record(
         f'tiki.set_scale({sx_step!r}, {sy_step!r}, unit={u_txt!r}, global_scale={global_box.isChecked()!r})'
     )

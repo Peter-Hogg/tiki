@@ -16,7 +16,21 @@ from typing import Any
 from . import bridge
 
 SERVER_NAME = 'tiki-mcp'
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
+    '2025-06-18',
+    '2025-03-26',
+    '2024-11-05',
+)
 DEFAULT_PROTOCOL_VERSION = '2024-11-05'
+
+
+def negotiate_protocol_version(requested: Any) -> str:
+    """Negotiate an MCP protocol version supported by this server."""
+    if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS:
+        return requested
+    if requested is None or requested == '':
+        return DEFAULT_PROTOCOL_VERSION
+    return SUPPORTED_PROTOCOL_VERSIONS[0]
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -212,7 +226,8 @@ TOOLS: list[dict[str, Any]] = [
         'name': 'tiki_macro',
         'description': (
             'Read, edit, verify, open, or save TIKI\'s recorded Python macro. Use action="verify" '
-            '(optionally with run=true) to syntax-check and clean-room test the macro in a fresh namespace.'
+            '(optionally with run=true) to syntax-check and run fresh-namespace execution against the session '
+            '(restoring live windows, layers, ROIs, and Results afterward by default).'
         ),
         'inputSchema': {
             'type': 'object',
@@ -232,8 +247,16 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 'run': {
                     'type': 'boolean',
-                    'description': 'When action="verify", also execute the macro in a clean empty namespace (default false).',
+                    'description': 'When action="verify", also execute the macro in a fresh empty namespace (default false).',
                     'default': False,
+                },
+                'restore': {
+                    'type': 'boolean',
+                    'description': (
+                        'When action="verify" and run=true, snapshot and unconditionally restore live '
+                        'windows, layers, ROIs, and Results afterward (default true).'
+                    ),
+                    'default': True,
                 },
             },
         },
@@ -241,8 +264,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         'name': 'tiki_checkpoint',
         'description': (
-            'Save or restore named snapshots of the active window\'s layers, ROIs, and Results table '
-            'so you can branch, test alternative pipelines, and revert cleanly.'
+            'Save or restore named snapshots of the active window\'s layers (or selected layers), ROIs, '
+            'and Results table so you can branch, test alternative pipelines, and revert cleanly. '
+            'Respects the user\'s Edit > Options > Memory / Limits budget and spills large arrays to temp disk.'
         ),
         'inputSchema': {
             'type': 'object',
@@ -254,6 +278,11 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 'name': {'type': ['string', 'null'], 'description': 'Checkpoint name (required for save/restore/delete).'},
                 'window': {'type': ['string', 'integer', 'null'], 'description': 'Target window title or index.'},
+                'layers': {
+                    'type': ['array', 'null'],
+                    'items': {'type': 'string'},
+                    'description': 'Optional subset of layer names to checkpoint (for action="save").',
+                },
             },
         },
     },
@@ -564,6 +593,7 @@ def _call_tool(
                     'code': args.get('code'),
                     'path': args.get('path'),
                     'run': bool(args.get('run', False)),
+                    'restore': bool(args.get('restore', True)),
                 },
                 name=socket_name,
                 client=client_name,
@@ -578,6 +608,7 @@ def _call_tool(
                     'action': str(args.get('action', 'list')),
                     'name': args.get('name'),
                     'window': args.get('window'),
+                    'layers': args.get('layers'),
                 },
                 name=socket_name,
                 client=client_name,
@@ -642,7 +673,7 @@ def handle_jsonrpc_message(
     client_name = (session_state or {}).get('client_name', 'tiki-mcp')
 
     if method == 'initialize':
-        proto = params.get('protocolVersion') or DEFAULT_PROTOCOL_VERSION
+        proto = negotiate_protocol_version(params.get('protocolVersion'))
         info = params.get('clientInfo')
         cname = (info.get('name') if isinstance(info, dict) else None) or 'tiki-mcp'
         if session_state is not None:
