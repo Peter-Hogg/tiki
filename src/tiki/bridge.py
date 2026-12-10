@@ -2117,14 +2117,26 @@ def _not_running_error(target: str) -> BridgeNotRunningError:
 
 def _discover_unix_sockets(target: str, explicit: bool) -> list[Path]:
     """Return candidate user-owned Unix socket paths to try connecting to."""
-    tmp = Path(tempfile.gettempdir())
-    primary = tmp / target
+    dirs: list[Path] = [Path(tempfile.gettempdir())]
+    slash_tmp = Path('/tmp')
+    if slash_tmp.exists() and slash_tmp.resolve() != dirs[0].resolve():
+        dirs.append(slash_tmp)
+
     candidates: list[Path] = []
-    if primary.exists():
-        candidates.append(primary)
+    seen: set[Path] = set()
+    for d in dirs:
+        primary = d / target
+        if primary.exists() and primary not in seen:
+            candidates.append(primary)
+            seen.add(primary)
     if not explicit and hasattr(os, 'getuid'):
         prefix = f'tiki-agent-{os.getuid()}-'
-        others = [p for p in tmp.glob(f'{prefix}*') if p != primary]
+        others: list[Path] = []
+        for d in dirs:
+            for p in d.glob(f'{prefix}*'):
+                if p not in seen:
+                    others.append(p)
+                    seen.add(p)
         others.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
         candidates.extend(others)
     return candidates
@@ -2159,6 +2171,7 @@ def send_request(
         raw = b''
         last_err: OSError | None = None
         for sock_path in candidates:
+            connected = False
             try:
                 if hasattr(os, 'getuid') and sock_path.stat().st_uid != os.getuid():
                     continue
@@ -2166,6 +2179,7 @@ def send_request(
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                     s.settimeout(timeout)
                     s.connect(str(sock_path))
+                    connected = True
                     s.sendall(payload)
                     chunks: list[bytes] = []
                     while True:
@@ -2178,6 +2192,13 @@ def send_request(
                 raw = b''.join(chunks).split(b'\n', 1)[0]
                 last_err = None
                 break
+            except TimeoutError as exc:
+                if connected:
+                    raise BridgeError(
+                        f'Timed out waiting for response from TIKI Agent Bridge on {target!r}'
+                    ) from exc
+                last_err = exc
+                continue
             except OSError as exc:
                 last_err = exc
                 continue

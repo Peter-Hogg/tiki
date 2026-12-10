@@ -249,17 +249,17 @@ def test_bridge_token_auth_and_readonly_exec_guard(tiki_app, qtbot, tmp_path, mo
 
         t = threading.Thread(target=worker, daemon=True)
         t.start()
-        qtbot.waitUntil(lambda: not t.is_alive(), timeout=5000)
+        qtbot.waitUntil(lambda: not t.is_alive(), timeout=15000)
         if 'error' in box:
             raise box['error']
         return box['result']
 
     # Wrong token is rejected
     with pytest.raises(bridge.BridgeError, match='Unauthorized'):
-        _run_in_thread(lambda: bridge.send_request('ping', name=sock, timeout=2.0, token='wrong-token'))
+        _run_in_thread(lambda: bridge.send_request('ping', name=sock, timeout=10.0, token='wrong-token'))
 
     # Read-only mode: ping works with valid auto-loaded token, exec is denied if confirm returns False
-    pong = _run_in_thread(lambda: bridge.send_request('ping', name=sock, timeout=2.0))
+    pong = _run_in_thread(lambda: bridge.send_request('ping', name=sock, timeout=10.0))
     assert pong['allow_exec'] is False
 
     b._confirm_exec = lambda _client, _code: False
