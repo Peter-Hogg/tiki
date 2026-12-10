@@ -36,6 +36,25 @@ def _open_sample_image(app: Tiki) -> np.ndarray:
     return data
 
 
+def _run_in_thread(qtbot, fn, *, timeout_ms: int = 15000):
+    """Flush pending Qt events, run ``fn`` on a worker thread, and pump Qt until done."""
+    qtbot.wait(10)
+    box: dict = {}
+
+    def worker():
+        try:
+            box['result'] = fn()
+        except BaseException as exc:
+            box['error'] = exc
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    qtbot.waitUntil(lambda: not t.is_alive(), timeout=timeout_ms)
+    if 'error' in box:
+        raise box['error']
+    return box['result']
+
+
 def test_bridge_lifecycle_and_ping(tiki_app):
     sock = f'tiki-test-{uuid.uuid4().hex[:8]}'
     b = tiki_app.start_agent_bridge(name=sock)
@@ -147,25 +166,9 @@ def test_bridge_socket_roundtrip_and_mcp_server(tiki_app, qtbot):
     sock = f'tiki-test-{uuid.uuid4().hex[:8]}'
     tiki_app.start_agent_bridge(name=sock)
 
-    def _run_in_thread(fn):
-        box: dict = {}
-
-        def worker():
-            try:
-                box['result'] = fn()
-            except BaseException as exc:
-                box['error'] = exc
-
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
-        qtbot.waitUntil(lambda: not t.is_alive(), timeout=5000)
-        if 'error' in box:
-            raise box['error']
-        return box['result']
-
     # Direct socket ping with client name updates the toolbar indicator to connected
     assert tiki_app.agent_indicator.property('agentState') == 'ready'
-    pong = _run_in_thread(lambda: bridge.send_request('ping', name=sock, timeout=3.0, client='Antigravity'))
+    pong = _run_in_thread(qtbot, lambda: bridge.send_request('ping', name=sock, timeout=10.0, client='Antigravity'))
     assert pong['active_window'] == 'cells.tif'
     assert tiki_app.agent_indicator.property('agentState') == 'connected'
     assert 'Antigravity' in tiki_app.agent_indicator.text()
@@ -186,6 +189,7 @@ def test_bridge_socket_roundtrip_and_mcp_server(tiki_app, qtbot):
 
     # MCP tool call over real local socket: tiki_snapshot returns an image block & updates client label
     snap_resp = _run_in_thread(
+        qtbot,
         lambda: mcp_server.handle_jsonrpc_message(
             {
                 'jsonrpc': '2.0',
@@ -195,7 +199,7 @@ def test_bridge_socket_roundtrip_and_mcp_server(tiki_app, qtbot):
             },
             socket_name=sock,
             session_state=session_state,
-        )
+        ),
     )
     assert snap_resp['result']['isError'] is False
     assert 'Claude' in tiki_app.agent_indicator.text()
@@ -238,28 +242,12 @@ def test_bridge_token_auth_and_readonly_exec_guard(tiki_app, qtbot, tmp_path, mo
     if os.name == 'posix':
         assert stat.S_IMODE(tfile.stat().st_mode) == 0o600
 
-    def _run_in_thread(fn):
-        box: dict = {}
-
-        def worker():
-            try:
-                box['result'] = fn()
-            except BaseException as exc:
-                box['error'] = exc
-
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
-        qtbot.waitUntil(lambda: not t.is_alive(), timeout=15000)
-        if 'error' in box:
-            raise box['error']
-        return box['result']
-
     # Wrong token is rejected
     with pytest.raises(bridge.BridgeError, match='Unauthorized'):
-        _run_in_thread(lambda: bridge.send_request('ping', name=sock, timeout=10.0, token='wrong-token'))
+        _run_in_thread(qtbot, lambda: bridge.send_request('ping', name=sock, timeout=10.0, token='wrong-token'))
 
     # Read-only mode: ping works with valid auto-loaded token, exec is denied if confirm returns False
-    pong = _run_in_thread(lambda: bridge.send_request('ping', name=sock, timeout=10.0))
+    pong = _run_in_thread(qtbot, lambda: bridge.send_request('ping', name=sock, timeout=10.0))
     assert pong['allow_exec'] is False
 
     b._confirm_exec = lambda _client, _code: False
@@ -453,22 +441,6 @@ def test_mcp_resources_prompts_and_new_tools(tiki_app, qtbot):
     sock = f'tiki-test-{uuid.uuid4().hex[:8]}'
     tiki_app.start_agent_bridge(name=sock)
 
-    def _run_in_thread(fn):
-        box: dict = {}
-
-        def worker():
-            try:
-                box['result'] = fn()
-            except BaseException as exc:
-                box['error'] = exc
-
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
-        qtbot.waitUntil(lambda: not t.is_alive(), timeout=5000)
-        if 'error' in box:
-            raise box['error']
-        return box['result']
-
     # Capabilities advertise tools, resources, prompts
     init = mcp_server.handle_jsonrpc_message({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}})
     caps = init['result']['capabilities']
@@ -484,19 +456,21 @@ def test_mcp_resources_prompts_and_new_tools(tiki_app, qtbot):
     assert {'tiki://state', 'tiki://macro', 'tiki://results.csv', 'tiki://api'} <= uris
 
     csv_resp = _run_in_thread(
+        qtbot,
         lambda: mcp_server.handle_jsonrpc_message(
             {'jsonrpc': '2.0', 'id': 4, 'method': 'resources/read', 'params': {'uri': 'tiki://results.csv'}},
             socket_name=sock,
-        )
+        ),
     )
     csv_text = csv_resp['result']['contents'][0]['text']
     assert 'Label,Area' in csv_text and '256.0' in csv_text
 
     api_resp = _run_in_thread(
+        qtbot,
         lambda: mcp_server.handle_jsonrpc_message(
             {'jsonrpc': '2.0', 'id': 5, 'method': 'resources/read', 'params': {'uri': 'tiki://api'}},
             socket_name=sock,
-        )
+        ),
     )
     assert 'tiki.filter(' in api_resp['result']['contents'][0]['text']
 
