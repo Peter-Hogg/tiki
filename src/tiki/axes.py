@@ -206,9 +206,15 @@ def physical_scale_3d(info: AxesInfo) -> tuple[tuple[float, float, float], str |
     x_ax = info.axes[x_idx] if x_idx is not None else None
     z_ax = info.axes[z_idx] if z_idx is not None else None
 
-    sy = float(y_ax.step) if (y_ax is not None and y_ax.step) else 1.0
-    sx = float(x_ax.step) if (x_ax is not None and x_ax.step) else sy
     unit = spatial_unit(info)
+    if y_ax is not None and y_ax.step:
+        sy = convert_unit(float(y_ax.step), y_ax.unit, unit) if unit else float(y_ax.step)
+    else:
+        sy = 1.0
+    if x_ax is not None and x_ax.step:
+        sx = convert_unit(float(x_ax.step), x_ax.unit, unit) if unit else float(x_ax.step)
+    else:
+        sx = sy
     z_assumed = info.z_assumed
 
     if z_ax is not None and z_ax.step:
@@ -998,23 +1004,36 @@ def stack_axis(info: AxesInfo, prefer: str = 'TZ') -> int | None:
     return None
 
 
-def geometry(image, ndim: int | None = None, drop: int | None = None) -> dict:
+def geometry(image, ndim: int | None = None, drop: int | None = None, keep: list[int] | tuple[int, ...] | None = None) -> dict:
     """scale/translate/units for a new layer lining up with ``image``.
 
-    ``ndim=2`` gives a plane overlay (ROIs, previews); ``drop`` removes one
-    axis (channel split). Passing units at construction matters: napari
-    disables units in a window if layers disagree even momentarily.
+    ``ndim=2`` gives a plane overlay (ROIs, previews); ``ndim=3`` on a >3D image
+    with a semantic Z axis keeps ``[Z, Y, X]`` (matching :func:`fit`); ``drop``
+    removes one axis (channel split); ``keep`` selects explicit axis indices.
+    Passing units at construction matters: napari disables units in a window if
+    layers disagree even momentarily.
     """
-    keep = [i for i in range(image.ndim) if i != drop]
-    if ndim is not None:
-        keep = keep[-ndim:]
+    if keep is not None:
+        kept = list(keep)
+    else:
+        kept = [i for i in range(image.ndim) if i != drop]
+        if ndim is not None and len(kept) > ndim:
+            if ndim == 3 and len(kept) > 3:
+                info = get(image)
+                z = info.index('Z')
+                if z is not None and z in kept and z not in kept[-2:]:
+                    kept = [z, kept[-2], kept[-1]]
+                else:
+                    kept = kept[-ndim:]
+            else:
+                kept = kept[-ndim:]
     out = {
-        'scale': [image.scale[i] for i in keep],
-        'translate': [image.translate[i] for i in keep],
+        'scale': [image.scale[i] for i in kept],
+        'translate': [image.translate[i] for i in kept],
     }
     units = getattr(image, 'units', None)
     if units is not None:
-        out['units'] = tuple(str(units[i]) for i in keep)
+        out['units'] = tuple(str(units[i]) for i in kept)
     return out
 
 

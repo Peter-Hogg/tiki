@@ -93,6 +93,11 @@ def test_bridge_state_and_results(tiki_app):
     assert res['row_count'] == 1
     assert res['rows'][0]['Area'] == 256.0
 
+    # Read-only mode blocks clearing Results when confirm_api rejects; API mode allows it
+    b._confirm_api = lambda _c, _call: False
+    with pytest.raises(PermissionError):
+        b.handle('results', {'action': 'clear'})
+    b.permission_mode = 'api'
     cleared = b.handle('results', {'action': 'clear'})
     assert cleared['cleared'] is True
     assert b.handle('results', {'action': 'get'})['row_count'] == 0
@@ -134,10 +139,17 @@ def test_bridge_macro_replace_save_and_open_editor(tiki_app, tmp_path):
     b = tiki_app.start_agent_bridge(name=f'tiki-test-{uuid.uuid4().hex[:8]}')
     clean_script = '# Clean pipeline\ntiki.threshold(200, 2000)\ntiki.analyze_particles()\n'
 
+    out_file = tmp_path / 'cell_pipeline.py'
+    b._confirm_api = lambda _c, _call: False
+    with pytest.raises(PermissionError):
+        b.handle('macro', {'action': 'replace', 'code': clean_script})
+    with pytest.raises(PermissionError):
+        b.handle('macro', {'action': 'save', 'code': clean_script, 'path': str(out_file)})
+
+    b.permission_mode = 'api'
     replaced = b.handle('macro', {'action': 'replace', 'code': clean_script})
     assert replaced['code'] == clean_script
 
-    out_file = tmp_path / 'cell_pipeline.py'
     saved = b.handle('macro', {'action': 'save', 'path': str(out_file)})
     assert saved['path'] == str(out_file)
     assert out_file.read_text(encoding='utf-8') == clean_script

@@ -100,11 +100,24 @@ def _diff_has_changes(diff: dict[str, Any] | None) -> bool:
     return bool(
         diff.get('layers_added')
         or diff.get('layers_removed')
+        or diff.get('layers_modified')
         or diff.get('windows_added')
         or diff.get('windows_removed')
         or diff.get('rois_delta')
         or diff.get('results_rows_delta')
     )
+
+
+_MAX_FINGERPRINT_BYTES = 32 * (2**20)
+
+
+def _layer_data_fingerprint(layer: Any) -> str | None:
+    """Fast content hash for concrete in-memory NumPy arrays (skips lazy Dask/Zarr)."""
+    data = getattr(layer, 'data', None)
+    if not isinstance(data, np.ndarray) or data.nbytes > _MAX_FINGERPRINT_BYTES:
+        return None
+    buf = data if data.flags.c_contiguous else np.ascontiguousarray(data)
+    return hashlib.blake2b(buf, digest_size=8).hexdigest()
 
 
 class BridgeError(RuntimeError):
@@ -242,16 +255,7 @@ def _capture_viewer_array(viewer) -> np.ndarray:
     for ly in viewer.layers:
         if not isinstance(ly, Labels) or not ly.visible or ly.name in roi_mod.PREVIEW_NAMES:
             continue
-        data = ly.data
-        if data.ndim > 2:
-            offset = len(step) - data.ndim
-            idx = tuple(
-                int(np.clip(step[offset + d] if 0 <= offset + d < len(step) else 0, 0, data.shape[d] - 1))
-                for d in range(data.ndim - 2)
-            )
-            plane = np.asarray(data[idx])
-        else:
-            plane = np.asarray(data)
+        plane = _extract_layer_2d_plane(ly, viewer)
         if plane.shape[:2] != (h, w):
             continue
         mask = plane > 0
@@ -282,14 +286,32 @@ def _extract_2d_plane(data: Any, step: tuple[int, ...], *, is_rgb: bool = False)
     return np.asarray(data[idx])
 
 
+def _extract_layer_2d_plane(layer: Any, viewer: Any) -> np.ndarray:
+    """Slice the currently displayed 2D (or 2D+RGB) plane of ``layer`` using world-to-data coordinates."""
+    from . import roi as roi_mod
+
+    data = getattr(layer, 'data', None)
+    is_rgb = bool(getattr(layer, 'rgb', False))
+    ndim = len(data.shape) - (1 if is_rgb else 0)
+    if ndim <= 2:
+        return np.asarray(data)
+    if hasattr(layer, 'world_to_data') and hasattr(viewer, 'dims') and hasattr(viewer.dims, 'point'):
+        try:
+            idx = roi_mod.current_index(viewer, layer)
+            return np.asarray(data[idx[:-2]])
+        except Exception:
+            pass
+    step = tuple(int(s) for s in viewer.dims.current_step)
+    return _extract_2d_plane(data, step, is_rgb=is_rgb)
+
+
 def _compute_image_stats(layer, viewer) -> dict[str, Any] | None:
     """Fast intensity summary on the active 2D plane of an Image layer."""
     data = getattr(layer, 'data', None)
     if data is None or not hasattr(data, 'shape') or data.size == 0:
         return None
     try:
-        step = tuple(int(s) for s in viewer.dims.current_step)
-        plane = _extract_2d_plane(data, step, is_rgb=bool(getattr(layer, 'rgb', False)))
+        plane = _extract_layer_2d_plane(layer, viewer)
         arr = np.asarray(plane, dtype=np.float64)
         finite = arr[np.isfinite(arr)]
         if finite.size == 0:
@@ -490,7 +512,8 @@ class AgentBridge:
 
         self.paused = False
         self._activity: deque[dict[str, Any]] = deque(maxlen=200)
-        self._ledger: SessionLedger = getattr(app, 'ledger', None) or SessionLedger()
+        existing_ledger = getattr(app, 'ledger', None)
+        self._ledger: SessionLedger = existing_ledger if existing_ledger is not None else SessionLedger()
         self._unrecorded_mutations: list[dict[str, Any]] = []
         self._verified_macro_hash: str | None = None
         self._activity_seq = 0
@@ -876,16 +899,37 @@ class AgentBridge:
             if active is not None
             else []
         )
+        layer_hashes: dict[str, str] = {}
+        if active is not None:
+            for ly in active.layers:
+                if ly.name in roi_mod.PREVIEW_NAMES:
+                    continue
+                fp = _layer_data_fingerprint(ly)
+                if fp is not None:
+                    layer_hashes[ly.name] = fp
         rois = len(self.app.roi_manager.rois) if self.app.roi_manager is not None else 0
         rows = len(self.app.results.rows)
-        return {'windows': wins, 'layers': layers, 'rois': rois, 'results_rows': rows}
+        return {
+            'windows': wins,
+            'layers': layers,
+            'layer_hashes': layer_hashes,
+            'rois': rois,
+            'results_rows': rows,
+        }
 
     def _diff_state_markers(self, before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+        before_hashes = before.get('layer_hashes') or {}
+        after_hashes = after.get('layer_hashes') or {}
+        modified = [
+            name for name, fp in after_hashes.items()
+            if name in before_hashes and before_hashes[name] != fp
+        ]
         return {
             'windows_added': [w for w in after['windows'] if w not in before['windows']],
             'windows_removed': [w for w in before['windows'] if w not in after['windows']],
             'layers_added': [l for l in after['layers'] if l not in before['layers']],
             'layers_removed': [l for l in before['layers'] if l not in after['layers']],
+            'layers_modified': modified,
             'rois_delta': after['rois'] - before['rois'],
             'results_rows_delta': after['results_rows'] - before['results_rows'],
         }
@@ -989,12 +1033,14 @@ class AgentBridge:
             else method
         )
         mutated = bool(
-            ok
-            and (
-                _diff_has_changes(diff)
-                or (method == 'action' and params.get('method') in ('set_scale', 'save_tiff'))
-                or (method == 'results' and params.get('action') == 'clear')
-                or method == 'undo'
+            _diff_has_changes(diff)
+            or (
+                ok
+                and (
+                    (method == 'action' and params.get('method') in ('set_scale', 'save_tiff'))
+                    or (method == 'results' and params.get('action') == 'clear')
+                    or method == 'undo'
+                )
             )
         )
         self._ledger.record(
@@ -1005,7 +1051,7 @@ class AgentBridge:
             mutated=mutated,
             layers=self._active_layer_refs(),
             params=params,
-            diff=diff if ok else None,
+            diff=diff if (ok or _diff_has_changes(diff)) else None,
             error=error,
             duration_ms=duration_ms,
             extra={'summary': entry['summary'], 'output': entry['output']},
@@ -1366,10 +1412,14 @@ class AgentBridge:
                         raise ValueError('contrast_limits must be [low, high]')
                     target_ly.contrast_limits = (float(contrast_limits[0]), float(contrast_limits[1]))
                 if colormap is not None:
+                    from . import contrast
+
                     try:
-                        self.app.set_lut(str(colormap))
+                        contrast.apply_lut(target_ly, str(colormap))
                     except Exception:
                         target_ly.colormap = str(colormap)
+                    if hasattr(self.app, '_refresh_channels_tool'):
+                        self.app._refresh_channels_tool(viewer)
 
         if reset_view:
             viewer.reset_view()
@@ -1407,7 +1457,15 @@ class AgentBridge:
         before = self._capture_state_marker()
         api = MacroAPI(self.app)
         fn = getattr(api, method_name)
-        ret = fn(**kwargs)
+        rec_win = getattr(self.app, 'recorder_window', None)
+        was_paused = getattr(rec_win, 'paused', False) if rec_win is not None else False
+        if rec_win is not None:
+            rec_win.paused = True
+        try:
+            ret = fn(**kwargs)
+        finally:
+            if rec_win is not None:
+                rec_win.paused = was_paused
         QApplication.processEvents()
         after = self._capture_state_marker()
         diff = self._diff_state_markers(before, after)
@@ -1481,14 +1539,25 @@ class AgentBridge:
         QApplication.processEvents()
         after = self._capture_state_marker()
         diff = self._diff_state_markers(before, after)
-        if ok and not recorded and _diff_has_changes(diff):
+        active = self.app.windows.active
+        if active is not None and diff.get('layers_modified'):
+            from . import metadata as meta_mod
+
+            for ly in active.layers:
+                if ly.name in diff['layers_modified']:
+                    meta_mod.bump_revision(ly)
+        if not recorded and _diff_has_changes(diff):
+            reason = (
+                'exec_failed_after_mutation'
+                if not ok
+                else ('record=False' if not record else 'recorder_paused')
+            )
             self._unrecorded_mutations.append({
                 'timestamp': time.strftime('%H:%M:%S'),
                 'kind': 'exec',
                 'call': code.strip().splitlines()[0][:120],
-                'reason': 'record=False' if not record else 'recorder_paused',
+                'reason': reason,
             })
-        active = self.app.windows.active
         return {
             'ok': ok,
             'output': output,
@@ -1539,10 +1608,14 @@ class AgentBridge:
                 'name': ly.name,
                 'visible': bool(ly.visible),
                 'opacity': float(ly.opacity),
+                'blending': str(getattr(ly, 'blending', 'translucent')),
                 'scale': tuple(float(s) for s in ly.scale),
                 'translate': tuple(float(t) for t in ly.translate),
                 'metadata': copy.deepcopy(dict(ly.metadata or {})),
             }
+            units = getattr(ly, 'units', None)
+            if units is not None:
+                entry['units'] = tuple(str(u) for u in units)
             if isinstance(ly, (Image, Labels)):
                 est = _estimate_array_bytes(ly.data)
                 if _is_lazy_array(ly.data) and est > self._checkpoint_max_bytes:
@@ -1614,6 +1687,10 @@ class AgentBridge:
                 'translate': entry['translate'],
                 'metadata': copy.deepcopy(entry['metadata']),
             }
+            if 'blending' in entry:
+                common['blending'] = entry['blending']
+            if entry.get('units') is not None:
+                common['units'] = entry['units']
             if kind in ('Image', 'Labels'):
                 if entry.get('storage') == 'disk':
                     arr = np.load(entry['disk_path'], allow_pickle=False)
@@ -1704,6 +1781,7 @@ class AgentBridge:
                     else []
                 )
                 orig_results = copy.deepcopy(list(self.app.results.rows))
+                orig_results_units = dict(self.app.results.column_units)
                 if restore:
                     for v in orig_viewers:
                         layers_snap, _, _ = self._snapshot_viewer_layers(
@@ -1743,6 +1821,8 @@ class AgentBridge:
                         self.app.results.clear()
                         if orig_results:
                             self.app.results.add_rows(copy.deepcopy(orig_results))
+                        if orig_results_units:
+                            self.app.results.set_units(dict(orig_results_units), replace=True)
                         if orig_active is not None and orig_active in self.app.windows.viewers:
                             self.app.windows.activate(orig_active)
                         QApplication.processEvents()
@@ -1760,13 +1840,22 @@ class AgentBridge:
                 )
                 if res['valid']:
                     verified_hash = self._macro_hash(text)
-                    self._verified_macro_hash = verified_hash
-                    if verified_hash == self._macro_hash(self._current_macro_text()):
-                        self._unrecorded_mutations.clear()
+                    diff_changed = _diff_has_changes(res['diff'])
+                    if not self._unrecorded_mutations or diff_changed:
+                        self._verified_macro_hash = verified_hash
+                        if verified_hash == self._macro_hash(self._current_macro_text()):
+                            self._unrecorded_mutations.clear()
+                    else:
+                        res['note'] += (
+                            ' Warning: macro produced no session state changes, so existing '
+                            'unrecorded-mutation warnings were not cleared.'
+                        )
                 res['reproducibility'] = self._reproducibility_status()
             return res
 
         self._require_not_paused(f'macro({action})')
+        if action in ('append', 'replace', 'clear', 'save'):
+            self._require_permission('api', f'macro.{action}({path or ""})')
         if action == 'append':
             if not code:
                 raise ValueError('code is required for macro action="append"')
@@ -1817,6 +1906,7 @@ class AgentBridge:
         res = self.app.results
         if action == 'clear':
             self._require_not_paused('results(clear)')
+            self._require_permission('api', 'results.clear()')
             res.clear()
             return {'cleared': True, 'row_count': 0}
         if action != 'get':
@@ -1835,6 +1925,7 @@ class AgentBridge:
         from .app import TikiError
 
         self._require_not_paused('undo')
+        self._require_permission('api', 'undo()')
         try:
             self.app.undo()
             return {'undone': True, 'status': self.app.status_label.text()}
@@ -1906,6 +1997,7 @@ class AgentBridge:
                 else []
             )
             results_rows = copy.deepcopy(list(self.app.results.rows))
+            results_units = dict(self.app.results.column_units)
 
             if existing_cp is not None:
                 self._cleanup_checkpoint_entry(self._checkpoints.pop(key))
@@ -1923,6 +2015,7 @@ class AgentBridge:
                 'disk_bytes': disk_bytes,
                 'rois': rois,
                 'results_rows': results_rows,
+                'results_units': results_units,
             }
             storage = (
                 'disk' if disk_bytes > 0 and ram_bytes == 0
@@ -1958,6 +2051,8 @@ class AgentBridge:
                 self.app.results.clear()
                 if cp['results_rows']:
                     self.app.results.add_rows(copy.deepcopy(cp['results_rows']))
+                if cp.get('results_units'):
+                    self.app.results.set_units(dict(cp['results_units']), replace=True)
             self.app.reapply_tool(viewer)
             QApplication.processEvents()
             return {
@@ -1997,9 +2092,8 @@ class AgentBridge:
             raise KeyError(f'no layer named {ref!r}; layers: {[ly.name for ly in vis_layers]}')
 
         la, lb = _resolve(layer_a), _resolve(layer_b)
-        step = tuple(int(s) for s in viewer.dims.current_step)
-        a = _extract_2d_plane(la.data, step, is_rgb=bool(getattr(la, 'rgb', False)))
-        b = _extract_2d_plane(lb.data, step, is_rgb=bool(getattr(lb, 'rgb', False)))
+        a = _extract_layer_2d_plane(la, viewer)
+        b = _extract_layer_2d_plane(lb, viewer)
         if a.shape != b.shape:
             raise ValueError(f'layer shapes differ: {la.name} {a.shape} vs {lb.name} {b.shape}')
 

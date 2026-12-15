@@ -308,14 +308,22 @@ def run_filter(tiki, key: str, viewer, image, values: dict, whole_stack: bool = 
         else:
             func = lambda plane: spec.func(plane, **values)  # noqa: E731
             blocks = nd.blocks(info, shape, index, nd.WHOLE, False)
-        result, cancelled = tiki.run_task(
-            spec.title, len(blocks), lambda tick: ops.map_blocks(func, image.data, blocks, progress=tick)
-        )
+        if not whole_stack and len(blocks) == 1:
+            def _run_single(tick):
+                res = np.ascontiguousarray(func(np.asarray(image.data[blocks[0]])))
+                if tick is not None:
+                    tick(1, 1)
+                return res
+            result, cancelled = tiki.run_task(spec.title, 1, _run_single)
+        else:
+            result, cancelled = tiki.run_task(
+                spec.title, len(blocks), lambda tick: ops.map_blocks(func, image.data, blocks, progress=tick)
+            )
         if cancelled:
             tiki.status(f'{spec.title} cancelled')
             return None
-        if not whole_stack:  # only the current volume was filtered: keep just that volume
-            result = result[blocks[0]]
+        if not whole_stack and result.ndim == image.ndim:
+            result = np.ascontiguousarray(result[blocks[0]])
         geometry = axes_mod.geometry(image) if result.ndim == image.ndim else axes_mod.geometry(image, ndim=3)
     else:
         result = spec.func(roi_mod.current_plane(viewer, image), **values)

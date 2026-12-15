@@ -464,7 +464,7 @@ class ThresholdWindow(QWidget):
             out = ops.segment(self._read(block), self.lo_val, self.hi_val, split, min_size)
             geometry = axes_mod.geometry(image, ndim=2)
             suffix = f' ({nd.block_label(info, block)})' if image.ndim > 2 else ''
-        elif scope == nd.VOLUME and z == image.ndim - 3:
+        elif scope == nd.VOLUME and z is not None:
             # one Z-volume, shown at every other position (like a 2D ROI on a movie)
             (block,) = nd.blocks(info, shape, self._index(), nd.VOLUME, False)
             vol = self._read(block)

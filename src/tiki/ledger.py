@@ -226,13 +226,13 @@ class SessionLedger:
             'source': str(source),
             'action': str(action),
             'ok': bool(ok),
-            'mutated': bool(mutated) if ok else False,
+            'mutated': bool(mutated),
         }
         if layers:
             event['layers'] = _sanitize_value(layers)
         if params:
             event['params'] = _sanitize_value(params)
-        if ok and diff:
+        if diff:
             event['diff'] = _sanitize_value(diff)
         if error:
             event['error'] = _sanitize_value(str(error))

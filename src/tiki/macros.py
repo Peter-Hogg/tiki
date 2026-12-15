@@ -205,10 +205,19 @@ class MacroAPI:
         from napari.layers import Image
 
         source = self.layer(like, window)
-        geometry = axes_mod.geometry(source, ndim=np.ndim(data) if np.ndim(data) < source.ndim else None)
-        layer = Image(data, name=name, **(geometry | kwargs))
+        arr_shape = tuple(data.shape) if hasattr(data, 'shape') else tuple(np.asarray(data).shape)
+        is_rgb = bool(kwargs.get('rgb', False))
+        eff_shape = arr_shape[:-1] if (is_rgb and len(arr_shape) >= 3) else arr_shape
+        eff_ndim = len(eff_shape)
+        geometry = axes_mod.geometry(source, ndim=eff_ndim if eff_ndim < source.ndim else None)
+        meta = dict(kwargs.pop('metadata', None) or {})
+        if 'axes' not in meta and eff_ndim <= source.ndim:
+            meta['axes'] = axes_mod.fit(axes_mod.get(source), eff_shape).to_dict()
+        layer = Image(data, name=name, metadata=meta, **(geometry | kwargs))
         viewer = self.viewer(window)
         viewer.add_layer(layer)
+        if hasattr(self._app, 'push_undo_layer'):
+            self._app.push_undo_layer(name, viewer, layer)
         self._app.reapply_tool(viewer)
         return layer
 
@@ -219,9 +228,14 @@ class MacroAPI:
         source = self.layer(like, window)
         data = np.asarray(data)
         geometry = axes_mod.geometry(source, ndim=data.ndim if data.ndim < source.ndim else None)
-        layer = Labels(data.astype(np.int32, copy=False), name=name, opacity=0.6, **geometry)
+        meta = {}
+        if data.ndim <= source.ndim:
+            meta['axes'] = axes_mod.fit(axes_mod.get(source), tuple(data.shape)).to_dict()
+        layer = Labels(data.astype(np.int32, copy=False), name=name, opacity=0.6, metadata=meta, **geometry)
         viewer = self.viewer(window)
         viewer.add_layer(layer)
+        if hasattr(self._app, 'push_undo_layer'):
+            self._app.push_undo_layer(name, viewer, layer)
         self._app.reapply_tool(viewer)
         return layer
 
@@ -377,22 +391,30 @@ class MacroAPI:
             out = ops.segment(np.asarray(image.data), lower, upper, split=split, min_size=min_size)
             geom = axes_mod.geometry(image)
             meta = {}
-        else:
-            blocks = nd.blocks(info, shape, index, scope, bool(connect_z and scope != nd.PLANE))
-            out = ops.threshold_blocks(image.data, lower, upper, blocks, split=split, min_size=min_size)
-            if scope == nd.PLANE:
-                out = out[blocks[0]]
-                geom = axes_mod.geometry(image, ndim=2)
-                meta = {}
-            elif scope == nd.VOLUME:
-                out = out[blocks[0]]
-                geom = axes_mod.geometry(image, ndim=3)
-                meta = {'axes': axes_mod.fit(info, out.shape).to_dict()}
+        elif scope == nd.PLANE:
+            (block,) = nd.blocks(info, shape, index, nd.PLANE, False)
+            out = ops.segment(np.asarray(image.data[block]), lower, upper, split=split, min_size=min_size)
+            geom = axes_mod.geometry(image, ndim=2)
+            meta = {}
+        elif scope == nd.VOLUME:
+            (block,) = nd.blocks(info, shape, index, nd.VOLUME, True)
+            vol = np.asarray(image.data[block])
+            if connect_z:
+                out = ops.segment(vol, lower, upper, split=split, min_size=min_size)
             else:
-                geom = axes_mod.geometry(image)
-                meta = {'axes': info.to_dict()}
+                planes = [(k, slice(None), slice(None)) for k in range(vol.shape[0])]
+                out = ops.threshold_blocks(vol, lower, upper, planes, split=split, min_size=min_size)
+            geom = axes_mod.geometry(image, ndim=3)
+            meta = {'axes': axes_mod.fit(info, out.shape).to_dict()}
+        else:
+            blocks = nd.blocks(info, shape, index, scope, bool(connect_z))
+            out = ops.threshold_blocks(image.data, lower, upper, blocks, split=split, min_size=min_size)
+            geom = axes_mod.geometry(image)
+            meta = {'axes': info.to_dict()}
         layer = Labels(out, name=f'{image.name} labels', opacity=0.6, metadata=meta, **geom)
         viewer.add_layer(layer)
+        if hasattr(self._app, 'push_undo_layer'):
+            self._app.push_undo_layer('Threshold', viewer, layer)
         self._app.reapply_tool(viewer)
         return layer
 

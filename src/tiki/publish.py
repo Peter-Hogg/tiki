@@ -117,41 +117,61 @@ def _layer_plane(layer: Image, step: tuple[int, ...]) -> np.ndarray:
 
 
 def render_plane_rgb(viewer, step: tuple[int, ...] | None = None) -> np.ndarray:
-    """Composite visible Image layers at ``step`` into uint8 RGB ``(H, W, 3)``."""
+    """Composite visible Image layers at ``step`` into uint8 RGB ``(H, W, 3)`` respecting layer blending."""
     layers = visible_image_layers(viewer)
     if not layers:
         target = roi_mod.target_image(viewer)
         if target is None:
             _error('No image open.')
         layers = [target]
+    explicit_step = step is not None
     if step is None:
         step = tuple(viewer.dims.current_step)
 
     ref_shape = roi_mod.spatial_shape(layers[0])
     acc = np.zeros(ref_shape + (3,), dtype=np.float32)
-    scalar_batch = []
+    has_base = False
 
     for ly in layers:
         if roi_mod.spatial_shape(ly) != ref_shape:
             continue
-        plane = _layer_plane(ly, step)
-        opacity = float(getattr(ly, 'opacity', 1.0))
+        if not explicit_step and ly.ndim > 2 and hasattr(ly, 'world_to_data') and hasattr(viewer.dims, 'point'):
+            try:
+                idx = roi_mod.current_index(viewer, ly)
+                plane = np.asarray(ly.data[idx[:-2]])
+            except Exception:
+                plane = _layer_plane(ly, step)
+        else:
+            plane = _layer_plane(ly, step)
+        opacity = float(np.clip(getattr(ly, 'opacity', 1.0), 0.0, 1.0))
+        blending = str(getattr(ly, 'blending', 'translucent')).lower()
+        alpha: float | np.ndarray = opacity
         if ly.rgb:
             rgb = plane[..., :3].astype(np.float32)
             if np.issubdtype(plane.dtype, np.integer):
                 hi = float(np.iinfo(plane.dtype).max)
-                rgb = rgb / (hi if hi > 0 else 255.0)
+                denom = hi if hi > 0 else 255.0
+                rgb = rgb / denom
+                if plane.shape[-1] == 4:
+                    alpha = opacity * (plane[..., 3:4].astype(np.float32) / denom)
             else:
                 rgb = np.clip(np.nan_to_num(rgb, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
-            acc += rgb * opacity
+                if plane.shape[-1] == 4:
+                    a = np.clip(np.nan_to_num(plane[..., 3:4].astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+                    alpha = opacity * a
         else:
             lo, hi = ly.contrast_limits
-            scalar_batch.append((plane, ly.colormap, (float(lo), float(hi)), opacity))
+            rgb = ops.composite_rgb([(plane, ly.colormap, (float(lo), float(hi)))]).astype(np.float32) / 255.0
 
-    if scalar_batch:
-        for plane, cmap, (lo, hi), opacity in scalar_batch:
-            comp = ops.composite_rgb([(plane, cmap, (lo, hi))]).astype(np.float32) / 255.0
-            acc += comp * opacity
+        if blending == 'additive':
+            acc = acc + rgb * alpha
+        elif blending == 'opaque':
+            acc = rgb.copy()
+        elif blending == 'minimum':
+            acc = np.minimum(acc, rgb) if has_base else rgb.copy()
+        else:  # translucent, translucent_no_depth, etc.
+            acc = acc * (1.0 - alpha) + rgb * alpha
+        has_base = True
 
     return np.clip(np.round(acc * 255.0), 0, 255).astype(np.uint8)
 

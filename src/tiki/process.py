@@ -3438,21 +3438,30 @@ def run_edge_detection(
             blocks = nd.blocks(info, shape, index, nd.WHOLE, False)
         if not _confirm_size(tiki, shape, f'Edge Detection ({m})'):
             return None
-        out, cancelled = tiki.run_task(
-            f'Edge Detection ({m})',
-            len(blocks),
-            lambda tick: ops.map_blocks(
-                fn,
-                img.data,
-                blocks,
-                out_dtype=np.uint8 if m == 'canny' else np.float32,
-                progress=tick,
-            ),
-        )
+        out_dtype = np.uint8 if m == 'canny' else np.float32
+        if not use_stack and len(blocks) == 1:
+            def _run_single_edge(tick):
+                res = np.asarray(fn(np.asarray(img.data[blocks[0]])), dtype=out_dtype)
+                if tick is not None:
+                    tick(1, 1)
+                return res
+            out, cancelled = tiki.run_task(f'Edge Detection ({m})', 1, _run_single_edge)
+        else:
+            out, cancelled = tiki.run_task(
+                f'Edge Detection ({m})',
+                len(blocks),
+                lambda tick: ops.map_blocks(
+                    fn,
+                    img.data,
+                    blocks,
+                    out_dtype=out_dtype,
+                    progress=tick,
+                ),
+            )
         if cancelled:
             return None
-        if not use_stack:
-            out = out[blocks[0]]
+        if not use_stack and out.ndim == img.ndim:
+            out = np.ascontiguousarray(out[blocks[0]])
     else:
         out = ops.detect_edges(roi_mod.current_plane(viewer, img), **opts)
 

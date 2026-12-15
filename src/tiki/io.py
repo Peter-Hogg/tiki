@@ -1223,9 +1223,9 @@ def _write_tiff_to(
         return axes.axes[idx] if idx is not None else None
 
     y_ax, x_ax, z_ax, t_ax = _axis('Y'), _axis('X'), _axis('Z'), _axis('T')
-    sy = float(y_ax.step) if y_ax and y_ax.step else None
-    sx = float(x_ax.step) if x_ax and x_ax.step else sy
     xy_unit = (y_ax.unit if y_ax and y_ax.unit else None) or (x_ax.unit if x_ax else None)
+    sy = _convert_unit(float(y_ax.step), y_ax.unit, xy_unit) if (y_ax and y_ax.step) else None
+    sx = _convert_unit(float(x_ax.step), x_ax.unit, xy_unit) if (x_ax and x_ax.step) else sy
 
     if want_ome:
         used_roles = set(axes.roles)
@@ -1237,11 +1237,21 @@ def _write_tiff_to(
             else:
                 ome_roles.append(ch)
         ome_meta: dict = {'axes': ''.join(ome_roles) + ('S' if rgb else '')}
-        if sx:
+        if x_ax and x_ax.step:
+            ome_meta['PhysicalSizeX'] = float(x_ax.step)
+            x_unit = x_ax.unit or xy_unit
+            if x_unit:
+                ome_meta['PhysicalSizeXUnit'] = x_unit
+        elif sx:
             ome_meta['PhysicalSizeX'] = sx
             if xy_unit:
                 ome_meta['PhysicalSizeXUnit'] = xy_unit
-        if sy:
+        if y_ax and y_ax.step:
+            ome_meta['PhysicalSizeY'] = float(y_ax.step)
+            y_unit = y_ax.unit or xy_unit
+            if y_unit:
+                ome_meta['PhysicalSizeYUnit'] = y_unit
+        elif sy:
             ome_meta['PhysicalSizeY'] = sy
             if xy_unit:
                 ome_meta['PhysicalSizeYUnit'] = xy_unit
