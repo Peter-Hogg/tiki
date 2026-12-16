@@ -382,23 +382,28 @@ class MacroAPI:
 
         from . import nd, ops
         from . import roi as roi_mod
+        from .threshold import _RgbAsGray
 
         viewer, image = self.viewer(), self.layer()
         info = axes_mod.get(image)
-        shape = tuple(image.data.shape[: image.ndim])
+        if info.index('C') is not None:
+            raise ValueError('split the channels first and threshold one channel')
+        data = _RgbAsGray(image.data) if image.rgb else image.data
+        shape = tuple(data.shape[: image.ndim])
         index = roi_mod.current_index(viewer, image)
         if image.ndim == 2:
-            out = ops.segment(np.asarray(image.data), lower, upper, split=split, min_size=min_size)
+            plane = np.asarray(image.data)[..., :3].mean(-1) if image.rgb else np.asarray(image.data)
+            out = ops.segment(plane, lower, upper, split=split, min_size=min_size)
             geom = axes_mod.geometry(image)
             meta = {}
         elif scope == nd.PLANE:
             (block,) = nd.blocks(info, shape, index, nd.PLANE, False)
-            out = ops.segment(np.asarray(image.data[block]), lower, upper, split=split, min_size=min_size)
+            out = ops.segment(np.asarray(data[block]), lower, upper, split=split, min_size=min_size)
             geom = axes_mod.geometry(image, ndim=2)
             meta = {}
         elif scope == nd.VOLUME:
             (block,) = nd.blocks(info, shape, index, nd.VOLUME, True)
-            vol = np.asarray(image.data[block])
+            vol = np.asarray(data[block])
             if connect_z:
                 out = ops.segment(vol, lower, upper, split=split, min_size=min_size)
             else:
@@ -408,7 +413,7 @@ class MacroAPI:
             meta = {'axes': axes_mod.fit(info, out.shape).to_dict()}
         else:
             blocks = nd.blocks(info, shape, index, scope, bool(connect_z))
-            out = ops.threshold_blocks(image.data, lower, upper, blocks, split=split, min_size=min_size)
+            out = ops.threshold_blocks(data, lower, upper, blocks, split=split, min_size=min_size)
             geom = axes_mod.geometry(image)
             meta = {'axes': info.to_dict()}
         layer = Labels(out, name=f'{image.name} labels', opacity=0.6, metadata=meta, **geom)

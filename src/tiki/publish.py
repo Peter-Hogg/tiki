@@ -116,15 +116,66 @@ def _layer_plane(layer: Image, step: tuple[int, ...]) -> np.ndarray:
     return np.asarray(data[tuple(idx)])
 
 
-def render_plane_rgb(viewer, step: tuple[int, ...] | None = None) -> np.ndarray:
-    """Composite visible Image layers at ``step`` into uint8 RGB ``(H, W, 3)`` respecting layer blending."""
+def _world_point_for_step(viewer, step: tuple[int, ...]) -> tuple[float, ...] | None:
+    """Convert a viewer ``dims.current_step`` tuple into viewer world coordinates."""
+    dims = getattr(viewer, 'dims', None)
+    ranges = getattr(dims, 'range', None) if dims is not None else None
+    if ranges is None or len(ranges) != len(step):
+        return None
+    pts: list[float] = []
+    for s, r in zip(step, ranges):
+        start = float(getattr(r, 'start', r[0]))
+        inc = float(getattr(r, 'step', r[2]))
+        pts.append(start + float(s) * inc)
+    return tuple(pts)
+
+
+def _world_point_for_layer_frame(viewer, image: Image, axis: int, frame_idx: int) -> tuple[float, ...] | None:
+    """Viewer world point obtained by setting ``image``'s ``axis`` to data index ``frame_idx``."""
+    dims = getattr(viewer, 'dims', None)
+    base_pt = getattr(dims, 'point', None) if dims is not None else None
+    if base_pt is None or not hasattr(image, 'data_to_world'):
+        return None
+    pt = [float(x) for x in base_pt]
+    data_pt = [0.0] * image.ndim
+    if 0 <= axis < image.ndim:
+        data_pt[axis] = float(frame_idx)
+        w = image.data_to_world(data_pt)
+        w_axis = len(pt) - image.ndim + axis
+        if 0 <= w_axis < len(pt):
+            pt[w_axis] = float(w[axis])
+    return tuple(pt)
+
+
+def _layer_plane_at_world(layer: Image, world_point: tuple[float, ...]) -> np.ndarray:
+    """Extract the 2D (or 2D RGB) plane of ``layer`` at ``world_point`` via ``world_to_data``."""
+    data = layer.data
+    n_lead = data.ndim - (3 if layer.rgb else 2)
+    if n_lead <= 0:
+        return np.asarray(data)
+    pt = layer.world_to_data(world_point[-layer.ndim:])
+    idx = tuple(int(np.clip(np.round(pt[d]), 0, data.shape[d] - 1)) for d in range(n_lead))
+    return np.asarray(data[idx])
+
+
+def render_plane_rgb(
+    viewer,
+    step: tuple[int, ...] | None = None,
+    *,
+    world_point: tuple[float, ...] | None = None,
+) -> np.ndarray:
+    """Composite visible Image layers at ``step`` / ``world_point`` into uint8 RGB ``(H, W, 3)`` respecting layer blending."""
     layers = visible_image_layers(viewer)
     if not layers:
         target = roi_mod.target_image(viewer)
         if target is None:
             _error('No image open.')
         layers = [target]
-    explicit_step = step is not None
+    if world_point is None:
+        if step is not None:
+            world_point = _world_point_for_step(viewer, step)
+        elif hasattr(getattr(viewer, 'dims', None), 'point'):
+            world_point = tuple(float(x) for x in viewer.dims.point)
     if step is None:
         step = tuple(viewer.dims.current_step)
 
@@ -135,10 +186,9 @@ def render_plane_rgb(viewer, step: tuple[int, ...] | None = None) -> np.ndarray:
     for ly in layers:
         if roi_mod.spatial_shape(ly) != ref_shape:
             continue
-        if not explicit_step and ly.ndim > 2 and hasattr(ly, 'world_to_data') and hasattr(viewer.dims, 'point'):
+        if world_point is not None and ly.ndim > 2 and hasattr(ly, 'world_to_data'):
             try:
-                idx = roi_mod.current_index(viewer, ly)
-                plane = np.asarray(ly.data[idx[:-2]])
+                plane = _layer_plane_at_world(ly, world_point)
             except Exception:
                 plane = _layer_plane(ly, step)
         else:
@@ -523,7 +573,8 @@ def export_movie(
         step = list(base_step)
         if 0 <= step_axis < len(step):
             step[step_axis] = int(frame_idx)
-        rgb = render_plane_rgb(viewer, tuple(step))
+        wp = _world_point_for_layer_frame(viewer, image, axis, int(frame_idx))
+        rgb = render_plane_rgb(viewer, tuple(step), world_point=wp)
         if not needs_overlay:
             return rgb
         ts = format_step_label(viewer, image, axis, frame_idx) if show_timestamp else None
@@ -1014,7 +1065,8 @@ def make_montage_dialog(tiki) -> None:
             step = list(base_step)
             if 0 <= step_offset + ax_idx < len(step):
                 step[step_offset + ax_idx] = int(idx)
-            frames.append(render_plane_rgb(v, tuple(step)))
+            wp = _world_point_for_layer_frame(v, layer, ax_idx, int(idx))
+            frames.append(render_plane_rgb(v, tuple(step), world_point=wp))
         stack = np.stack(frames, axis=0)
         montage = ops.make_montage(
             stack, axis=0, cols=cols_spin.value(), rows=rows_spin.value(),

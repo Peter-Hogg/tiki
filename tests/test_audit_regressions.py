@@ -409,3 +409,76 @@ def test_export_blending_respects_opaque_top_layer():
     v.layers['top'].blending = 'additive'
     rgb_add = publish.render_plane_rgb(v)
     assert tuple(int(c) for c in rgb_add[0, 0]) == (255, 255, 255)
+
+
+# 15. Unrelated macro must NOT clear unrecorded-mutation warnings
+def test_unrelated_macro_does_not_clear_unrecorded_warning():
+    app = _HeadlessApp()
+    app.open_data(np.ones((8, 8), dtype=np.float32), 'source')
+    b = AgentBridge(app, permission_mode='exec')
+
+    b.handle('exec', {'code': 'tiki.add_image(np.ones((8, 8), np.float32), name="unrecorded")', 'record': False})
+    b.handle('macro', {'action': 'replace', 'code': 'tiki.add_image(np.zeros((8, 8), np.float32), name="unrelated")\n'})
+    ver = b.handle('macro', {'action': 'verify', 'run': True})
+    assert ver['reproducibility']['reproducible'] is False
+    assert ver['reproducibility']['macro_verified'] is False
+    assert ver['reproducibility']['unrecorded_mutations'] == 1
+
+
+# 16. Large-array (>32 MiB) unrecorded exec conservatively invalidates provenance
+def test_large_array_unrecorded_exec_invalidates_provenance():
+    app = _HeadlessApp()
+    big = np.ones((129, 256, 256), dtype=np.float32)  # > 32 MiB
+    app.open_data(big, 'source')
+    b = AgentBridge(app, permission_mode='exec')
+
+    b.handle('macro', {'action': 'replace', 'code': 'pass\n'})
+    b.handle('macro', {'action': 'verify', 'run': True})
+
+    r = b.handle('exec', {'code': 'tiki.image()[0, 0, 0] = 7.0', 'record': False})
+    assert r['diff']['untracked_layers'] == ['source']
+    assert r['reproducibility']['reproducible'] is False
+    assert r['reproducibility']['unrecorded_mutations'] == 1
+    assert b._ledger.events[-1]['mutated'] is True
+
+
+# 17. RGB thresholding matches between GUI and Python MacroAPI
+def test_rgb_threshold_gui_python_parity():
+    app = _HeadlessApp()
+    rgb = np.zeros((8, 8, 3), dtype=np.uint8)
+    rgb[2:6, 2:6, 0] = 240  # mean intensity = 80
+    v = ViewerModel(title='rgb')
+    ly = v.add_image(rgb, name='rgb', rgb=True)
+    app.windows.viewers.append(v)
+    app.windows.active = v
+
+    win = ThresholdWindow(app)
+    win.set_target(v)
+    win.lo_val, win.hi_val = 50.0, 100.0
+    win.split.setChecked(True)
+    gui_layer = win.apply()
+    assert gui_layer is not None
+
+    v.layers.selection.active = ly
+    py_layer = MacroAPI(app).threshold(50.0, 100.0, scope='plane', split=True)
+    assert gui_layer.data.shape == (8, 8)
+    assert py_layer.data.shape == (8, 8)
+    assert int(gui_layer.data.max()) == 1
+    assert int(py_layer.data.max()) == 1
+    assert np.array_equal(gui_layer.data, py_layer.data)
+
+
+# 18. Explicit-step export respects per-layer calibration (world-to-data)
+def test_explicit_step_export_respects_calibration():
+    src = np.stack([np.full((8, 8), float(i), dtype=np.float32) for i in range(3)])
+    fine = np.zeros((11, 8, 8), dtype=np.float32)
+    v = ViewerModel(title='cal')
+    v.add_image(src, name='source', scale=(5.0, 1.0, 1.0), contrast_limits=(0.0, 2.0))
+    v.add_image(fine, name='fine', scale=(1.0, 1.0, 1.0), visible=False)
+    v.dims.set_point(0, 5.0)
+
+    rgb_display = publish.render_plane_rgb(v)
+    rgb_step = publish.render_plane_rgb(v, step=tuple(v.dims.current_step))
+    assert tuple(int(c) for c in rgb_display[0, 0]) == (128, 128, 128)
+    assert tuple(int(c) for c in rgb_step[0, 0]) == (128, 128, 128)
+

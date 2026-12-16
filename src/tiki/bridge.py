@@ -101,11 +101,53 @@ def _diff_has_changes(diff: dict[str, Any] | None) -> bool:
         diff.get('layers_added')
         or diff.get('layers_removed')
         or diff.get('layers_modified')
+        or diff.get('untracked_layers')
         or diff.get('windows_added')
         or diff.get('windows_removed')
         or diff.get('rois_delta')
         or diff.get('results_rows_delta')
     )
+
+
+def _strip_napari_suffix(name: str) -> str:
+    """Remove napari's automatic deduplication suffix like ``' [1]'``."""
+    return re.sub(r'\s*\[\d+\]$', '', name)
+
+
+def _verify_accounts_for_unrecorded(
+    unrecorded: list[dict[str, Any]],
+    verify_diff: dict[str, Any],
+    after_hashes: dict[str, str],
+) -> bool:
+    """Return True only if ``verify_diff`` reproduces every recorded unrecorded mutation."""
+    if not unrecorded:
+        return True
+    if not _diff_has_changes(verify_diff):
+        return False
+    v_added = list(verify_diff.get('layers_added') or [])
+    v_modified = set(verify_diff.get('layers_modified') or [])
+    v_added_bases = {_strip_napari_suffix(n): n for n in v_added}
+    for entry in unrecorded:
+        if entry.get('untracked_layers'):
+            return False
+        added_hashes = entry.get('added_hashes') or {}
+        for name in entry.get('layers_added') or []:
+            base = _strip_napari_suffix(name)
+            matched = v_added_bases.get(base)
+            if matched is None:
+                return False
+            exp_hash = added_hashes.get(name)
+            got_hash = after_hashes.get(matched)
+            if exp_hash is not None and got_hash is not None and exp_hash != got_hash:
+                return False
+        for name in entry.get('layers_modified') or []:
+            if name not in v_modified and _strip_napari_suffix(name) not in v_added_bases:
+                return False
+        if (entry.get('rois_delta') or 0) > 0 and (verify_diff.get('rois_delta') or 0) <= 0:
+            return False
+        if (entry.get('results_rows_delta') or 0) > 0 and (verify_diff.get('results_rows_delta') or 0) <= 0:
+            return False
+    return True
 
 
 _MAX_FINGERPRINT_BYTES = 32 * (2**20)
@@ -890,6 +932,8 @@ class AgentBridge:
             self._notify_status()
 
     def _capture_state_marker(self) -> dict[str, Any]:
+        from napari.layers import Image, Labels
+
         from . import roi as roi_mod
 
         wins = [v.title for v in self.app.windows.viewers]
@@ -900,30 +944,41 @@ class AgentBridge:
             else []
         )
         layer_hashes: dict[str, str] = {}
-        if active is not None:
-            for ly in active.layers:
+        all_layer_hashes: dict[tuple[str, str], str] = {}
+        untracked_layers: list[str] = []
+        for v in self.app.windows.viewers:
+            for ly in v.layers:
                 if ly.name in roi_mod.PREVIEW_NAMES:
                     continue
-                fp = _layer_data_fingerprint(ly)
-                if fp is not None:
-                    layer_hashes[ly.name] = fp
+                if isinstance(ly, (Image, Labels)):
+                    fp = _layer_data_fingerprint(ly)
+                    if fp is not None:
+                        all_layer_hashes[(v.title, ly.name)] = fp
+                        if v is active:
+                            layer_hashes[ly.name] = fp
+                    else:
+                        untracked_layers.append(ly.name)
         rois = len(self.app.roi_manager.rois) if self.app.roi_manager is not None else 0
         rows = len(self.app.results.rows)
         return {
             'windows': wins,
             'layers': layers,
             'layer_hashes': layer_hashes,
+            'all_layer_hashes': all_layer_hashes,
+            'untracked_layers': untracked_layers,
             'rois': rois,
             'results_rows': rows,
         }
 
     def _diff_state_markers(self, before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
-        before_hashes = before.get('layer_hashes') or {}
-        after_hashes = after.get('layer_hashes') or {}
-        modified = [
-            name for name, fp in after_hashes.items()
-            if name in before_hashes and before_hashes[name] != fp
-        ]
+        before_all = before.get('all_layer_hashes') or {}
+        after_all = after.get('all_layer_hashes') or {}
+        modified: list[str] = []
+        for key, fp in after_all.items():
+            if key in before_all and before_all[key] != fp:
+                name = key[1] if isinstance(key, tuple) else str(key)
+                if name not in modified:
+                    modified.append(name)
         return {
             'windows_added': [w for w in after['windows'] if w not in before['windows']],
             'windows_removed': [w for w in before['windows'] if w not in after['windows']],
@@ -1479,11 +1534,17 @@ class AgentBridge:
         if not recorded and (
             _diff_has_changes(diff) or method_name not in ('measure', 'measure_rows')
         ):
+            after_hashes = after.get('layer_hashes') or {}
             self._unrecorded_mutations.append({
                 'timestamp': time.strftime('%H:%M:%S'),
                 'kind': 'action',
                 'call': call_line,
                 'reason': 'record=False' if not record else 'recorder_paused',
+                'layers_added': list(diff.get('layers_added') or []),
+                'layers_modified': list(diff.get('layers_modified') or []),
+                'added_hashes': {n: after_hashes[n] for n in diff.get('layers_added') or [] if n in after_hashes},
+                'rois_delta': int(diff.get('rois_delta') or 0),
+                'results_rows_delta': int(diff.get('results_rows_delta') or 0),
             })
 
         active = self.app.windows.active
@@ -1540,23 +1601,36 @@ class AgentBridge:
         after = self._capture_state_marker()
         diff = self._diff_state_markers(before, after)
         active = self.app.windows.active
-        if active is not None and diff.get('layers_modified'):
+        if diff.get('layers_modified'):
             from . import metadata as meta_mod
 
-            for ly in active.layers:
-                if ly.name in diff['layers_modified']:
-                    meta_mod.bump_revision(ly)
+            for v in self.app.windows.viewers:
+                for ly in v.layers:
+                    if ly.name in diff['layers_modified']:
+                        meta_mod.bump_revision(ly)
+        untracked = sorted(set(before.get('untracked_layers') or ()) | set(after.get('untracked_layers') or ()))
+        if not recorded and untracked and not _diff_has_changes(diff):
+            diff['untracked_layers'] = untracked
         if not recorded and _diff_has_changes(diff):
-            reason = (
-                'exec_failed_after_mutation'
-                if not ok
-                else ('record=False' if not record else 'recorder_paused')
-            )
+            self._verified_macro_hash = None
+            if not ok:
+                reason = 'exec_failed_after_mutation'
+            elif diff.get('untracked_layers'):
+                reason = 'untracked_large_or_lazy_layer'
+            else:
+                reason = 'record=False' if not record else 'recorder_paused'
+            after_hashes = after.get('layer_hashes') or {}
             self._unrecorded_mutations.append({
                 'timestamp': time.strftime('%H:%M:%S'),
                 'kind': 'exec',
                 'call': code.strip().splitlines()[0][:120],
                 'reason': reason,
+                'layers_added': list(diff.get('layers_added') or []),
+                'layers_modified': list(diff.get('layers_modified') or []),
+                'untracked_layers': list(diff.get('untracked_layers') or []),
+                'added_hashes': {n: after_hashes[n] for n in diff.get('layers_added') or [] if n in after_hashes},
+                'rois_delta': int(diff.get('rois_delta') or 0),
+                'results_rows_delta': int(diff.get('results_rows_delta') or 0),
             })
         return {
             'ok': ok,
@@ -1840,15 +1914,19 @@ class AgentBridge:
                 )
                 if res['valid']:
                     verified_hash = self._macro_hash(text)
-                    diff_changed = _diff_has_changes(res['diff'])
-                    if not self._unrecorded_mutations or diff_changed:
+                    reproduced = _verify_accounts_for_unrecorded(
+                        self._unrecorded_mutations,
+                        res['diff'],
+                        after.get('layer_hashes') or {},
+                    )
+                    if reproduced:
                         self._verified_macro_hash = verified_hash
                         if verified_hash == self._macro_hash(self._current_macro_text()):
                             self._unrecorded_mutations.clear()
                     else:
                         res['note'] += (
-                            ' Warning: macro produced no session state changes, so existing '
-                            'unrecorded-mutation warnings were not cleared.'
+                            ' Warning: macro did not reproduce existing unrecorded mutations, so '
+                            'provenance warnings were not cleared.'
                         )
                 res['reproducibility'] = self._reproducibility_status()
             return res
