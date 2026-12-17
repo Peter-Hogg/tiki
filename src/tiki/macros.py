@@ -1115,11 +1115,12 @@ class MacroRecorderWindow(QWidget):
         return self.text.toPlainText()
 
     def create_macro(self):
+        from . import focus as focus_mod
+
         editor = MacroEditor(self.app)
         editor._load_text(self.code(), None)
         self.app.keep_window(editor)
-        editor.show()
-        editor.raise_()
+        focus_mod.show_window(editor, raise_window=True)
         return editor
 
     def copy(self) -> None:

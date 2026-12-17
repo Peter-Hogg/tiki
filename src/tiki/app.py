@@ -39,6 +39,7 @@ from qtpy.QtWidgets import (
 )
 
 from . import axes as axes_mod
+from . import focus as focus_mod
 from . import io, nd, ops, recent, style
 from . import metadata as meta_mod
 from . import roi as roi_mod
@@ -89,6 +90,7 @@ class Tiki(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        focus_mod.install_event_filter()
         io.enable_dask_cache()
         style.apply(self)
         self.setWindowTitle('TIKI')
@@ -109,6 +111,7 @@ class Tiki(QMainWindow):
         self.agent_activity_window = None
         self._agent_bridge_action = None
         self._agent_exec_action = None
+        self._no_focus_action = None
         self._agent_mode_actions: dict[str, QAction] = {}
         self._angle_points: list[tuple[float, float]] = []
         self.traces: list = []  # open TracesWindows (exported by Send to Notebook)
@@ -439,6 +442,15 @@ class Tiki(QMainWindow):
             self._actions[key] = act
             self._action_slots[key] = (w_label, w_slot)
 
+        no_focus_act = QAction("Don't Steal Focus (Background Mode)", self)
+        no_focus_act.setCheckable(True)
+        no_focus_act.setChecked(focus_mod.get_global_no_focus())
+        no_focus_act.setToolTip('Open and update TIKI windows without stealing OS keyboard focus from other apps')
+        no_focus_act.toggled.connect(lambda checked: self._run("Don't Steal Focus", lambda: self.set_no_focus(checked)))
+        self._no_focus_action = no_focus_act
+        self._actions["Window>Don't Steal Focus"] = no_focus_act
+        self._action_slots["Window>Don't Steal Focus"] = ("Don't Steal Focus", self.set_no_focus)
+
         m = mb.addMenu('&Help')
         self._add(m, 'Find Commands…', self.find_commands, 'Ctrl+L')
         self._add(m, 'Check for Updates…', self.check_for_updates)
@@ -450,6 +462,11 @@ class Tiki(QMainWindow):
         menu.addAction(self._actions['Window>Tile'])
         menu.addAction(self._actions['Window>Cascade'])
         menu.addAction(self._actions['Window>Synchronize Windows…'])
+        if self._no_focus_action is not None:
+            self._no_focus_action.blockSignals(True)
+            self._no_focus_action.setChecked(focus_mod.get_global_no_focus())
+            self._no_focus_action.blockSignals(False)
+            menu.addAction(self._no_focus_action)
         menu.addSeparator()
         toggle = menu.addAction('Show Layer List')
         toggle.triggered.connect(self.toggle_layer_list)
@@ -1887,8 +1904,7 @@ class Tiki(QMainWindow):
         if getattr(self, 'channels_window', None) is None:
             self.channels_window = ChannelsTool(self)
         self.channels_window.refresh()
-        self.channels_window.show()
-        self.channels_window.raise_()
+        focus_mod.show_window(self.channels_window, raise_window=True)
 
     def _refresh_channels_tool(self, viewer=None) -> None:
         win = getattr(self, 'channels_window', None)
@@ -1902,8 +1918,7 @@ class Tiki(QMainWindow):
         if self.contrast_window is None:
             self.contrast_window = BrightnessContrastWindow(self)
         win = self.contrast_window
-        win.show()
-        win.raise_()
+        focus_mod.show_window(win, raise_window=True)
         win.set_target(viewer)
 
     def set_lut(self, name: str) -> None:
@@ -1922,8 +1937,7 @@ class Tiki(QMainWindow):
         if self.threshold_window is None:
             self.threshold_window = ThresholdWindow(self)
         win = self.threshold_window
-        win.show()
-        win.raise_()
+        focus_mod.show_window(win, raise_window=True)
         win.set_target(viewer)
         win.update_preview()
 
@@ -1957,8 +1971,7 @@ class Tiki(QMainWindow):
         viewer, image = self.require_image()
         win = InfoWindow(viewer, image)
         self.keep_window(win)
-        win.show()
-        win.raise_()
+        focus_mod.show_window(win, raise_window=True)
         return win
 
     def _roi_box(self, viewer, image):
@@ -2148,7 +2161,7 @@ class Tiki(QMainWindow):
         window.destroyed.connect(lambda _=None, w=window: self.profiles.remove(w) if w in self.profiles else None)
         window.setAttribute(Qt.WA_DeleteOnClose)
         self.profiles.append(window)
-        window.show()
+        focus_mod.show_window(window)
         # drawing the ROI needs the image window, not the plot, to be on top
         self.windows.activate(viewer)
 
@@ -2211,8 +2224,7 @@ class Tiki(QMainWindow):
         self.show_results()
 
     def show_results(self) -> None:
-        self.results.show()
-        self.results.raise_()
+        focus_mod.show_window(self.results, raise_window=True)
 
     def plot_line_profile(self):
         from .widgets import LineProfileWindow
@@ -2224,7 +2236,7 @@ class Tiki(QMainWindow):
         self._roi(viewer)
         win = LineProfileWindow(viewer, image)
         self.keep_window(win)
-        win.show()
+        focus_mod.show_window(win)
         self.windows.activate(viewer)
         return win
 
@@ -2264,8 +2276,7 @@ class Tiki(QMainWindow):
 
         if self.roi_manager is None:
             self.roi_manager = RoiManager(self)
-        self.roi_manager.show()
-        self.roi_manager.raise_()
+        focus_mod.show_window(self.roi_manager, raise_window=True)
         return self.roi_manager
 
     def add_to_manager(self) -> None:
@@ -2312,7 +2323,7 @@ class Tiki(QMainWindow):
         self.traces.append(win)
         self.profiles.append(win)
         win.destroyed.connect(lambda _=None, w=win: [lst.remove(w) for lst in (self.traces, self.profiles) if w in lst])
-        win.show()
+        focus_mod.show_window(win)
         self.status(f'{len(names)} traces x {n_t} frames in {time.perf_counter() - t0:.1f} s')
         return win
 
@@ -2374,7 +2385,7 @@ class Tiki(QMainWindow):
         show_timer = QTimer(self)
         show_timer.setSingleShot(True)
         show_timer.setInterval(400)
-        show_timer.timeout.connect(lambda: dialog.show() if not done_flag[0] else None)
+        show_timer.timeout.connect(lambda: focus_mod.show_window(dialog) if not done_flag[0] else None)
         show_timer.start()
 
         worker.start()
@@ -2627,7 +2638,7 @@ class Tiki(QMainWindow):
 
         editor = MacroEditor(self, path)
         self.keep_window(editor)
-        editor.show()
+        focus_mod.show_window(editor)
         return editor
 
     def edit_macro(self):
@@ -2660,8 +2671,7 @@ class Tiki(QMainWindow):
 
         if getattr(self, 'log_window', None) is None:
             self.log_window = LogWindow()
-        self.log_window.show()
-        self.log_window.raise_()
+        focus_mod.show_window(self.log_window, raise_window=True)
         return self.log_window
 
     def log(self, text: str) -> None:
@@ -2672,8 +2682,7 @@ class Tiki(QMainWindow):
 
         if self.recorder_window is None:
             self.recorder_window = MacroRecorderWindow(self)
-        self.recorder_window.show()
-        self.recorder_window.raise_()
+        focus_mod.show_window(self.recorder_window, raise_window=True)
         return self.recorder_window
 
     def record(self, code: str) -> None:
@@ -2685,10 +2694,8 @@ class Tiki(QMainWindow):
 
         if self.console_window is None:
             self.console_window = PythonConsoleWindow(self)
-        self.console_window.show()
-        self.console_window.raise_()
-        self.console_window.activateWindow()
-        self.console_window.input.setFocus()
+        focus_mod.show_window(self.console_window, raise_window=True, activate=True)
+        focus_mod.focus_widget(self.console_window.input)
         return self.console_window
 
     def _agent_dot_icon(self, fill: str, border: str):
@@ -2803,8 +2810,7 @@ class Tiki(QMainWindow):
             self.agent_activity_window = AgentActivityWindow(self)
         self.agent_activity_window.sync_controls()
         self.agent_activity_window.reload()
-        self.agent_activity_window.show()
-        self.agent_activity_window.raise_()
+        focus_mod.show_window(self.agent_activity_window, raise_window=True)
         return self.agent_activity_window
 
     def _on_agent_activity(self, entry: dict) -> None:
@@ -3028,15 +3034,24 @@ class Tiki(QMainWindow):
         self.status(f'Cascaded {n} window(s)')
         return n
 
+    def set_no_focus(self, enabled: bool | None = None) -> bool:
+        """Toggle global non-focus-stealing (background) mode for TIKI windows."""
+        want = (not focus_mod.get_global_no_focus()) if enabled is None else bool(enabled)
+        focus_mod.set_global_no_focus(want)
+        if self._no_focus_action is not None:
+            self._no_focus_action.blockSignals(True)
+            self._no_focus_action.setChecked(want)
+            self._no_focus_action.blockSignals(False)
+        self.status("Don't Steal Focus: ON (background mode)" if want else "Don't Steal Focus: OFF")
+        return want
+
     def show_sync_windows(self):
         from .sync_windows import SynchronizeWindowsDialog
 
         if self.sync_window is None:
             self.sync_window = SynchronizeWindowsDialog(self)
         self.sync_window.refresh_windows()
-        self.sync_window.show()
-        self.sync_window.raise_()
-        self.sync_window.activateWindow()
+        focus_mod.show_window(self.sync_window, raise_window=True, activate=True)
         return self.sync_window
 
     def show_sam_window(self):
@@ -3047,9 +3062,7 @@ class Tiki(QMainWindow):
             win = SamWindow(self)
             self.sam_window = win
         win.attach(self.windows.active)
-        win.show()
-        win.raise_()
-        win.activateWindow()
+        focus_mod.show_window(win, raise_window=True, activate=True)
         return win
 
     def _fill_napari_plugins_menu(self) -> None:
@@ -3101,9 +3114,7 @@ class Tiki(QMainWindow):
             return
         qwin = getattr(viewer.window, '_qt_window', None)
         if qwin is not None:
-            qwin.show()
-            qwin.raise_()
-            qwin.activateWindow()
+            focus_mod.show_window(qwin, raise_window=True, activate=True)
         self.status(f'Opened plugin widget: {plugin_name} — {widget_name}')
 
     def _manage_napari_plugins(self) -> None:
@@ -3148,7 +3159,7 @@ class Tiki(QMainWindow):
         pos = f' ({nd.block_label(axes_mod.get(image), idx + (slice(None), slice(None)))})' if idx else ''
         win = HistogramWindow(f'Histogram of {image.name}{pos}, {where}', stats)
         self.keep_window(win)
-        win.show()
+        focus_mod.show_window(win)
 
     def _fill_recent_menu(self) -> None:
         menu = self.recent_menu
@@ -3234,7 +3245,7 @@ class Tiki(QMainWindow):
     def open_dropped(self, paths) -> None:
         """Open whatever was dropped, ImageJ-style: images (and folders of images)
         in new windows, .roi/.zip into the ROI Manager, .py macros in the editor."""
-        self.raise_()
+        focus_mod.raise_window(self)
         remaining = []
         opened_sequence = False
         for raw in paths:

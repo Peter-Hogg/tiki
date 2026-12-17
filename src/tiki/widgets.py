@@ -216,9 +216,10 @@ class ResultsTable(QWidget):
             lay = QVBoxLayout(win)
             lay.addWidget(tbl)
             lay.addWidget(copy_btn, alignment=Qt.AlignRight)
+            from . import focus as focus_mod
+
             self._summary_win = win
-            win.show()
-            win.raise_()
+            focus_mod.show_window(win, raise_window=True)
         return summary
 
     def clear(self) -> None:

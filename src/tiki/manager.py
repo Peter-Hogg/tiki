@@ -13,6 +13,7 @@ from qtpy.QtGui import QKeySequence, QShortcut
 from qtpy.QtWidgets import QAction, QMenu
 
 from . import axes as axes_mod
+from . import focus as focus_mod
 from . import roi as roi_mod
 
 
@@ -54,8 +55,10 @@ class WindowManager(QObject):
         without it the axes are guessed (last two = Y, X).
         """
         title = self.unique_title(name)
-        viewer = napari.Viewer(title=title, show=True)
+        viewer = napari.Viewer(title=title, show=False)
         try:
+            focus_mod.prepare_window(viewer.window._qt_window)
+            viewer.show()
             self._slim(viewer)
             if data is not None:
                 image_kwargs.setdefault('name', title)
@@ -194,9 +197,7 @@ class WindowManager(QObject):
     def activate(self, viewer: napari.Viewer) -> None:
         """Bring ``viewer`` to the front and make it current."""
         qwin = viewer.window._qt_window
-        qwin.showNormal() if qwin.isMinimized() else qwin.show()
-        qwin.raise_()
-        qwin.activateWindow()
+        focus_mod.show_window(qwin, raise_window=True, activate=True)
         self.set_active(viewer)
 
     def viewer_for_window(self, qwin) -> napari.Viewer | None:

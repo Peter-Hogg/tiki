@@ -29,6 +29,8 @@ from typing import Any
 
 import numpy as np
 
+from . import focus as focus_mod
+
 
 PERMISSION_MODES = ('readonly', 'api', 'exec')
 
@@ -1146,7 +1148,8 @@ class AgentBridge:
         prev_flag = getattr(self.app, '_ledger_in_bridge_call', False)
         self.app._ledger_in_bridge_call = True
         try:
-            result = fn(**params)
+            with focus_mod.suppressed():
+                result = fn(**params)
         except Exception as exc:
             self.app._ledger_in_bridge_call = prev_flag
             self._log_activity(
@@ -1956,8 +1959,7 @@ class AgentBridge:
             editor = macros.MacroEditor(self.app)
             editor._load_text(text, None)
             self.app.keep_window(editor)
-            editor.show()
-            editor.raise_()
+            focus_mod.show_window(editor, raise_window=True)
             return {'opened': True, 'lines': len(text.splitlines())}
         if action == 'save':
             rec = self.app.recorder_window

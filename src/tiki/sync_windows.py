@@ -80,9 +80,12 @@ def tile_windows(viewers: list, toolbar_window=None) -> int:
         r, c = divmod(idx, cols)
         x = rect.left() + c * cell_w
         y = rect.top() + r * cell_h
-        qw.showNormal()
+        from . import focus as focus_mod
+
+        if not focus_mod.is_suppressed():
+            qw.showNormal()
         qw.setGeometry(x, y, cell_w, cell_h)
-        qw.raise_()
+        focus_mod.raise_window(qw)
     return n
 
 
@@ -105,9 +108,12 @@ def cascade_windows(viewers: list, toolbar_window=None) -> int:
     for idx, qw in enumerate(qwins):
         dx = (idx * step) % (max_x_off + 1) if max_x_off > 0 else 0
         dy = (idx * step) % (max_y_off + 1) if max_y_off > 0 else 0
-        qw.showNormal()
+        from . import focus as focus_mod
+
+        if not focus_mod.is_suppressed():
+            qw.showNormal()
         qw.setGeometry(rect.left() + dx, rect.top() + dy, win_w, win_h)
-        qw.raise_()
+        focus_mod.raise_window(qw)
     return n
 
 

@@ -44,11 +44,15 @@ def main(argv: list[str] | None = None) -> int:
                         help='enable the local Agent Bridge for MCP / external AI agents')
     parser.add_argument('--headless', action='store_true',
                         help='run offscreen without showing GUI windows (useful with --agent-bridge)')
+    parser.add_argument('--no-focus', action='store_true',
+                        help='open and update windows without stealing OS keyboard focus')
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
 
     if args.headless:
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         args.no_splash = True
+    if args.no_focus:
+        os.environ['TIKI_NO_FOCUS'] = '1'
 
     if args.install_desktop or args.uninstall_desktop:
         from . import desktop
@@ -90,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     from napari.qt import get_qapp
     from qtpy.QtGui import QIcon
 
-    from . import desktop
+    from . import desktop, focus
     from .app import Tiki, install_excepthook
 
     app = get_qapp()
@@ -108,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.agent_bridge:
         tiki.start_agent_bridge()
     if not args.headless:
-        tiki.show()
+        focus.show_window(tiki)
     if splash_mod is not None:
         splash_mod.finish_splash(splash, app, tiki)
     if args.files:

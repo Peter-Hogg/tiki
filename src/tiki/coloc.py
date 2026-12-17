@@ -302,10 +302,11 @@ def colocalization_dialog(tiki):
         plot_x, plot_y = arr1[plot_mask], arr2[plot_mask]
     else:
         plot_x, plot_y = arr1.ravel(), arr2.ravel()
+    from . import focus as focus_mod
+
     win = ColocalizationWindow(tiki, l1.name, l2.name, plot_x, plot_y, stats, scope_label=scope_label)
     tiki.keep_window(win)
-    win.show()
-    win.raise_()
+    focus_mod.show_window(win, raise_window=True)
     tiki.record(
         '# Colocalization: select two layers with tiki.image(...); stats via tiki.ops.colocalization_stats(...)'
     )

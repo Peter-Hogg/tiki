@@ -59,12 +59,9 @@ def send_to_running(files: list[str], sample: bool = False, name: str | None = N
 
 
 def _activate_toolbar(tiki) -> None:
-    if tiki.isMinimized():
-        tiki.showNormal()
-    else:
-        tiki.show()
-    tiki.raise_()
-    tiki.activateWindow()
+    from . import focus as focus_mod
+
+    focus_mod.show_window(tiki, raise_window=True, activate=True)
 
 
 def _handle_message(tiki, raw: bytes) -> None:
