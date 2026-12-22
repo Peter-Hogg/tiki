@@ -39,9 +39,13 @@ from qtpy.QtWidgets import (
 )
 
 from . import axes as axes_mod
+from . import autonomy as autonomy_mod
 from . import focus as focus_mod
+from . import interaction as inter_mod
 from . import io, nd, ops, recent, style
+from . import memory as memory_mod
 from . import metadata as meta_mod
+from . import reproducibility as repro_mod
 from . import roi as roi_mod
 from . import settings as settings_mod
 from .icons import tool_icon
@@ -109,21 +113,33 @@ class Tiki(QMainWindow):
         self.sync_window = None
         self.agent_bridge = None
         self.agent_activity_window = None
+        self.feedback_window = None
         self._agent_bridge_action = None
         self._agent_exec_action = None
         self._no_focus_action = None
         self._agent_mode_actions: dict[str, QAction] = {}
+        self._autonomy_mode_actions: dict[str, QAction] = {}
         self._angle_points: list[tuple[float, float]] = []
         self.traces: list = []  # open TracesWindows (exported by Send to Notebook)
         self._last_roi: tuple[np.ndarray, str] | None = None
         self._undo_stack: list[dict] = []
         self.memory_settings = settings_mod.load()
+        self.autonomy_config = settings_mod.to_autonomy_config(self.memory_settings)
         self.UNDO_MAX = self.memory_settings.undo_max_steps
         self.UNDO_MAX_BYTES = self.memory_settings.undo_max_bytes
         self.ledger = SessionLedger()
+        self.feedback_store = inter_mod.FeedbackStore(session_id=self.ledger.session_id, ledger=self.ledger)
+        self.analysis_memory = memory_mod.AnalysisMemory(
+            session_id=self.ledger.session_id,
+            ledger=self.ledger,
+            feedback_store=self.feedback_store,
+        )
+        self.branch_manager = repro_mod.BranchManager()
         self._ledger_in_bridge_call = False
         self._hooked_viewers: set[int] = set()
         self._hooked_label_layers: set[int] = set()
+        self._hooked_annotation_layers: set[int] = set()
+        self._last_focused_window: str | None = None
         self._pending_paint: dict[int, dict] = {}
         self._paint_flush_timer = QTimer(self)
         self._paint_flush_timer.setSingleShot(True)
@@ -167,6 +183,22 @@ class Tiki(QMainWindow):
             if name == self.tool:
                 action.setChecked(True)
         row.addStretch()
+        self.submit_selection_btn = QToolButton()
+        self.submit_selection_btn.setText('Send Selection')
+        self.submit_selection_btn.setAutoRaise(True)
+        self.submit_selection_btn.setCursor(Qt.PointingHandCursor)
+        self.submit_selection_btn.setToolTip(
+            'Send the active window, drawn ROI/Points, or selected label to the Agent\n'
+            '(also copies a compact pointer to the clipboard)'
+        )
+        self.submit_selection_btn.setStyleSheet(
+            'QToolButton { color: #1d4ed8; font-weight: 600; font-size: 11px; '
+            'padding: 2px 8px; border-radius: 10px; background: #eff6ff; border: 1px solid #bfdbfe; }'
+            'QToolButton:hover { background: #dbeafe; }'
+        )
+        self.submit_selection_btn.clicked.connect(lambda: self._run('Send Selection to Agent', self.submit_selection_to_agent))
+        self.submit_selection_btn.setVisible(False)
+        row.addWidget(self.submit_selection_btn)
         self.agent_indicator = QToolButton()
         self.agent_indicator.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.agent_indicator.setAutoRaise(True)
@@ -414,6 +446,21 @@ class Tiki(QMainWindow):
             perm_menu.addAction(act)
             self._agent_mode_actions[mode_key] = act
         self._add(m, 'Agent Activity Log…', self.show_agent_activity)
+        self._add(m, 'Scientific Feedback & Reviews…', self.show_feedback_window)
+        self._add(m, 'Setup MCP Client…', self.show_mcp_setup)
+        autonomy_menu = m.addMenu('Scientific Autonomy')
+        autonomy_group = QActionGroup(self)
+        autonomy_group.setExclusive(True)
+        for amode in autonomy_mod.AUTONOMY_MODES:
+            act = QAction(amode.title(), self, checkable=True)
+            act.setToolTip(autonomy_mod.AUTONOMY_DESCRIPTIONS[amode])
+            act.setChecked(amode == self.autonomy_config.mode)
+            act.triggered.connect(
+                lambda _=False, am=amode: self._run('Scientific Autonomy', lambda: self.set_agent_autonomy_mode(am))
+            )
+            autonomy_group.addAction(act)
+            autonomy_menu.addAction(act)
+            self._autonomy_mode_actions[amode] = act
         m.addSeparator()
         macros = m.addMenu('Macros')
         self.macros_menu = macros
@@ -841,6 +888,13 @@ class Tiki(QMainWindow):
     def _on_active_changed(self, viewer) -> None:
         if viewer is not None:
             self.apply_tool(viewer)
+            if viewer.title != self._last_focused_window:
+                self._last_focused_window = viewer.title
+                self.record_human_event(
+                    action='focus_window',
+                    mutated=False,
+                    params={'window': viewer.title},
+                )
         if self.contrast_window is not None and self.contrast_window.isVisible():
             self.contrast_window.set_target(viewer)
         if self.threshold_window is not None and self.threshold_window.isVisible():
@@ -1405,14 +1459,64 @@ class Tiki(QMainWindow):
             self._attach_layer_hooks(ly)
 
     def _attach_layer_hooks(self, layer) -> None:
+        from napari.layers import Points, Shapes
+
         meta_mod.ensure_identity(layer)
+        lid = id(layer)
         if isinstance(layer, Labels):
-            lid = id(layer)
             if lid not in self._hooked_label_layers:
                 self._hooked_label_layers.add(lid)
                 paint_emitter = getattr(getattr(layer, 'events', None), 'paint', None)
                 if paint_emitter is not None:
                     paint_emitter.connect(lambda ev, ly=layer: self._on_labels_paint(ly, ev))
+        elif isinstance(layer, (Shapes, Points)):
+            if lid not in self._hooked_annotation_layers:
+                self._hooked_annotation_layers.add(lid)
+                data_emitter = getattr(getattr(layer, 'events', None), 'data', None)
+                if data_emitter is not None:
+                    data_emitter.connect(lambda _ev, ly=layer: self._on_canvas_annotation_changed(ly))
+
+    def _on_canvas_annotation_changed(self, layer) -> None:
+        """Record human ROI / Points drawing events so agents immediately see what the user selected."""
+        if self._ledger_in_bridge_call:
+            return
+        from napari.layers import Points, Shapes
+
+        win_title = None
+        for v in self.windows.viewers:
+            if layer in v.layers:
+                win_title = v.title
+                break
+        if isinstance(layer, Shapes):
+            n = int(getattr(layer, 'nshapes', len(layer.data)))
+            info: dict = {'window': win_title, 'layer': layer.name, 'count': n}
+            if n > 0:
+                idx = max(layer.selected_data) if getattr(layer, 'selected_data', None) else (n - 1)
+                idx = min(max(0, int(idx)), n - 1)
+                verts = np.asarray(layer.data[idx], dtype=float)
+                if verts.ndim == 2 and verts.shape[0] > 0 and verts.shape[1] >= 2:
+                    ys, xs = verts[:, -2], verts[:, -1]
+                    info['shape_type'] = str(layer.shape_type[idx])
+                    info['bbox_yx'] = [int(np.floor(ys.min())), int(np.floor(xs.min())), int(np.ceil(ys.max())), int(np.ceil(xs.max()))]
+                    info['centroid_yx'] = [round(float(ys.mean()), 1), round(float(xs.mean()), 1)]
+            self.record_human_event(
+                action='roi_drawn',
+                mutated=False,
+                layers=[meta_mod.layer_ref(layer)],
+                params=info,
+            )
+        elif isinstance(layer, Points):
+            pts = np.asarray(layer.data, dtype=float)
+            n = int(len(pts))
+            info = {'window': win_title, 'layer': layer.name, 'count': n}
+            if n > 0 and pts.ndim == 2 and pts.shape[1] >= 2:
+                info['last_point_yx'] = [round(float(pts[-1, -2]), 1), round(float(pts[-1, -1]), 1)]
+            self.record_human_event(
+                action='points_placed',
+                mutated=False,
+                layers=[meta_mod.layer_ref(layer)],
+                params=info,
+            )
 
     def _on_labels_paint(self, layer, event) -> None:
         atoms = getattr(event, 'value', None)
@@ -1618,15 +1722,23 @@ class Tiki(QMainWindow):
             settings_mod.save(cfg)
             cfg = settings_mod.load()
         self.memory_settings = cfg
+        self.autonomy_config = settings_mod.to_autonomy_config(cfg)
         self.UNDO_MAX = cfg.undo_max_steps
         self.UNDO_MAX_BYTES = cfg.undo_max_bytes
         self._trim_undo_stack()
+        for am, act in self._autonomy_mode_actions.items():
+            act.blockSignals(True)
+            act.setChecked(am == self.autonomy_config.mode)
+            act.blockSignals(False)
         if self.agent_bridge is not None:
             self.agent_bridge.apply_checkpoint_budget(
                 max_bytes=cfg.checkpoint_max_bytes,
                 max_count=cfg.checkpoint_max_count,
                 disk_spill_bytes=cfg.checkpoint_disk_spill_bytes,
             )
+            self.agent_bridge._autonomy = self.autonomy_config
+        if self.agent_activity_window is not None:
+            self.agent_activity_window.sync_controls()
         return cfg
 
     def memory_options_dialog(self) -> None:
@@ -1674,6 +1786,46 @@ class Tiki(QMainWindow):
         spill_mb.setValue(cfg.checkpoint_disk_spill_mb)
         form.addRow('Checkpoint disk-spill threshold:', spill_mb)
 
+        autonomy_box = QComboBox(dlg)
+        for amode in autonomy_mod.AUTONOMY_MODES:
+            autonomy_box.addItem(amode.title(), amode)
+        aidx = autonomy_box.findData(cfg.autonomy_mode)
+        if aidx >= 0:
+            autonomy_box.setCurrentIndex(aidx)
+        form.addRow('Scientific autonomy mode:', autonomy_box)
+
+        agent_rt = QSpinBox(dlg)
+        agent_rt.setRange(5, 3600)
+        agent_rt.setSuffix(' s')
+        agent_rt.setValue(cfg.agent_max_runtime_s)
+        form.addRow('Agent max runtime:', agent_rt)
+
+        agent_ram = QSpinBox(dlg)
+        agent_ram.setRange(64, 131072)
+        agent_ram.setSingleStep(128)
+        agent_ram.setSuffix(' MB')
+        agent_ram.setValue(cfg.agent_max_ram_mb)
+        form.addRow('Agent RAM budget:', agent_ram)
+
+        agent_cands = QSpinBox(dlg)
+        agent_cands.setRange(1, 200)
+        agent_cands.setValue(cfg.agent_max_candidates)
+        form.addRow('Agent max candidates:', agent_cands)
+
+        agent_snap = QSpinBox(dlg)
+        agent_snap.setRange(128, 4096)
+        agent_snap.setSingleStep(128)
+        agent_snap.setSuffix(' px')
+        agent_snap.setValue(cfg.agent_max_snapshot_size)
+        form.addRow('Agent max snapshot size:', agent_snap)
+
+        agent_out = QSpinBox(dlg)
+        agent_out.setRange(16, 65536)
+        agent_out.setSingleStep(64)
+        agent_out.setSuffix(' MB')
+        agent_out.setValue(cfg.agent_max_output_mb)
+        form.addRow('Agent max output size:', agent_out)
+
         layout.addLayout(form)
 
         undo_used = sum(e.get('bytes', 0) for e in self._undo_stack) / (2**20)
@@ -1703,6 +1855,14 @@ class Tiki(QMainWindow):
             cp_mb.setValue(defaults.checkpoint_max_mb)
             cp_count.setValue(defaults.checkpoint_max_count)
             spill_mb.setValue(defaults.checkpoint_disk_spill_mb)
+            idx = autonomy_box.findData(defaults.autonomy_mode)
+            if idx >= 0:
+                autonomy_box.setCurrentIndex(idx)
+            agent_rt.setValue(defaults.agent_max_runtime_s)
+            agent_ram.setValue(defaults.agent_max_ram_mb)
+            agent_cands.setValue(defaults.agent_max_candidates)
+            agent_snap.setValue(defaults.agent_max_snapshot_size)
+            agent_out.setValue(defaults.agent_max_output_mb)
 
         buttons.button(QDialogButtonBox.RestoreDefaults).clicked.connect(_reset_defaults)
         buttons.accepted.connect(dlg.accept)
@@ -1716,6 +1876,13 @@ class Tiki(QMainWindow):
                 checkpoint_max_mb=cp_mb.value(),
                 checkpoint_max_count=cp_count.value(),
                 checkpoint_disk_spill_mb=spill_mb.value(),
+                autonomy_mode=str(autonomy_box.currentData() or defaults.autonomy_mode),
+                agent_max_runtime_s=agent_rt.value(),
+                agent_max_ram_mb=agent_ram.value(),
+                agent_max_gpu_mb=cfg.agent_max_gpu_mb,
+                agent_max_candidates=agent_cands.value(),
+                agent_max_snapshot_size=agent_snap.value(),
+                agent_max_output_mb=agent_out.value(),
             )
             self.apply_memory_settings(updated, persist=True)
             self.status(
@@ -2723,12 +2890,108 @@ class Tiki(QMainWindow):
             'exec': 'Full Python execution',
         }.get(b.permission_mode, b.permission_mode)
 
+    def submit_selection_to_agent(self) -> dict | None:
+        """Send the active window's current ROI/Points/label selection to the Agent and clipboard."""
+        from napari.layers import Labels, Points, Shapes
+
+        viewer = self.windows.active
+        if viewer is None:
+            self.status('No active image window to send to Agent')
+            return None
+
+        shapes_summary: list[dict] = []
+        points_summary: list[dict] = []
+        selected_label: int | None = None
+        sel_ly = viewer.layers.selection.active
+        if isinstance(sel_ly, Labels) and sel_ly.name not in roi_mod.PREVIEW_NAMES:
+            try:
+                selected_label = int(sel_ly.selected_label)
+            except Exception:
+                selected_label = None
+
+        for ly in viewer.layers:
+            if ly.name in roi_mod.PREVIEW_NAMES:
+                continue
+            if isinstance(ly, Shapes) and getattr(ly, 'nshapes', len(ly.data)) > 0:
+                n = int(getattr(ly, 'nshapes', len(ly.data)))
+                sel_set = set(getattr(ly, 'selected_data', ()) or ())
+                for i in range(min(n, 20)):
+                    verts = np.asarray(ly.data[i], dtype=float)
+                    if verts.ndim == 2 and verts.shape[0] > 0 and verts.shape[1] >= 2:
+                        ys, xs = verts[:, -2], verts[:, -1]
+                        shapes_summary.append({
+                            'layer': ly.name,
+                            'index': i,
+                            'shape_type': str(ly.shape_type[i]),
+                            'bbox_yx': [int(np.floor(ys.min())), int(np.floor(xs.min())), int(np.ceil(ys.max())), int(np.ceil(xs.max()))],
+                            'centroid_yx': [round(float(ys.mean()), 1), round(float(xs.mean()), 1)],
+                            'selected': i in sel_set,
+                        })
+            elif isinstance(ly, Points) and len(ly.data) > 0:
+                pts = np.asarray(ly.data, dtype=float)
+                points_summary.append({
+                    'layer': ly.name,
+                    'count': int(len(pts)),
+                    'coords_yx': [[round(float(p[-2]), 1), round(float(p[-1]), 1)] for p in pts[-20:] if p.size >= 2],
+                })
+
+        # Also capture structured annotations onto any pending feedback request (or session store)
+        pending_reqs = [r for r in self.feedback_store.list_requests() if r.status in ('pending', 'in_progress')]
+        target_req_id = pending_reqs[-1].request_id if pending_reqs else None
+        captured = inter_mod.collect_current_viewer_annotations(
+            self,
+            viewer,
+            category='positive_example',
+            comment='Submitted via toolbar Send Selection button',
+            request_id=target_req_id,
+        )
+        for ann in captured:
+            self.feedback_store.add_annotation(ann)
+
+        payload = {
+            'window': viewer.title,
+            'current_step': [int(s) for s in viewer.dims.current_step],
+            'shapes': shapes_summary,
+            'points': points_summary,
+            'selected_label': selected_label,
+            'captured_annotations': len(captured),
+            'request_id': target_req_id,
+        }
+        self.record_human_event(
+            action='submit_selection',
+            mutated=False,
+            params=payload,
+        )
+
+        # Build a concise one-line pointer and copy to clipboard for effortless pasting in chat
+        parts = [viewer.title]
+        if shapes_summary:
+            s0 = shapes_summary[-1]
+            parts.append(f"{s0['shape_type']} ROI bbox={s0['bbox_yx']} center={s0['centroid_yx']}")
+        if points_summary:
+            total_pts = sum(p['count'] for p in points_summary)
+            parts.append(f'{total_pts} point(s)')
+        if selected_label is not None and selected_label > 0:
+            parts.append(f'label #{selected_label}')
+        pointer = f"[TIKI selection: {' | '.join(parts)}]"
+        try:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(pointer)
+        except Exception:
+            pass
+        self.status(f'Sent selection on {viewer.title} to Agent (copied pointer to clipboard)')
+        return payload
+
     def _update_agent_indicator(self) -> None:
         btn = getattr(self, 'agent_indicator', None)
         if btn is None:
             return
         b = self.agent_bridge
         mode = self._agent_mode_label(b)
+        sub_btn = getattr(self, 'submit_selection_btn', None)
+        if sub_btn is not None:
+            sub_btn.setVisible(bool(b is not None and b.is_running))
         if b is not None and b.is_connected:
             client = b.connected_client or 'Connected'
             label = client if len(client) <= 16 else client[:15] + '…'
@@ -2789,6 +3052,7 @@ class Tiki(QMainWindow):
 
         menu = QMenu(self)
         menu.addAction('Agent Activity Log…', self.show_agent_activity)
+        menu.addAction('Setup MCP Client…', self.show_mcp_setup)
         menu.addSeparator()
         b = self.agent_bridge
         if b is not None and b.is_running:
@@ -2803,6 +3067,11 @@ class Tiki(QMainWindow):
             menu.addAction('Start Agent Bridge', self.start_agent_bridge)
         menu.exec_(self.agent_indicator.mapToGlobal(pos))
 
+    def show_mcp_setup(self):
+        from . import mcp_setup
+
+        return mcp_setup.show_mcp_setup_dialog(self)
+
     def show_agent_activity(self):
         from .agent_ui import AgentActivityWindow
 
@@ -2812,6 +3081,29 @@ class Tiki(QMainWindow):
         self.agent_activity_window.reload()
         focus_mod.show_window(self.agent_activity_window, raise_window=True)
         return self.agent_activity_window
+
+    def show_feedback_window(self, request_id: str | None = None):
+        from .review_ui import HumanFeedbackWindow
+
+        if self.feedback_window is None:
+            self.feedback_window = HumanFeedbackWindow(self, self.feedback_store)
+        if request_id is not None:
+            self.feedback_window.select_request(request_id)
+        else:
+            self.feedback_window.refresh()
+        focus_mod.show_window(self.feedback_window, raise_window=True)
+        return self.feedback_window
+
+    def set_agent_autonomy_mode(self, mode: str) -> str:
+        mode_l = str(mode).strip().lower()
+        if mode_l not in autonomy_mod.AUTONOMY_MODES:
+            raise ValueError(f'autonomy mode must be one of {autonomy_mod.AUTONOMY_MODES}')
+        updated = settings_mod.MemorySettings(
+            **{**self.memory_settings.__dict__, 'autonomy_mode': mode_l}
+        )
+        self.apply_memory_settings(updated, persist=True)
+        self.status(f'Scientific autonomy mode: {mode_l.title()}')
+        return mode_l
 
     def _on_agent_activity(self, entry: dict) -> None:
         if self.agent_activity_window is not None:
@@ -3294,7 +3586,7 @@ class Tiki(QMainWindow):
         self.windows.close_all()
         self.results.close()
         for w in (self.contrast_window, self.threshold_window, self.roi_manager, self.console_window,
-                  self.recorder_window, self.sync_window, self.agent_activity_window,
+                  self.recorder_window, self.sync_window, self.agent_activity_window, self.feedback_window,
                   getattr(self, 'channels_window', None),
                   getattr(self, 'sam_window', None),
                   getattr(self, 'log_window', None), getattr(self.results, '_summary_win', None)):

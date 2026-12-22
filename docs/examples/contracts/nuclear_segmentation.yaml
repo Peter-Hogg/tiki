@@ -1,0 +1,17 @@
+analysis: nuclear_segmentation
+input:
+  axes: ZCYX
+  channel: DAPI
+  calibration_required: true
+  forbid_nonfinite: true
+  max_saturated_frac: 0.01
+constraints:
+  preserve_original: true
+  preserve_spatial_dimensions: true
+  preserve_calibration: true
+  forbid_lossy_conversion: true
+  output_type: instance_labels
+validation:
+  exclude_border_objects: true
+  require_visual_review: true
+  require_recorded_macro: true

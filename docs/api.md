@@ -34,3 +34,31 @@ scripts and notebooks.
    :members:
    :undoc-members:
 ```
+
+## Scientific agent infrastructure
+
+```{eval-rst}
+.. automodule:: tiki.contracts
+   :members:
+   :undoc-members:
+
+.. automodule:: tiki.sampling
+   :members:
+   :undoc-members:
+
+.. automodule:: tiki.explore
+   :members:
+   :undoc-members:
+
+.. automodule:: tiki.memory
+   :members:
+   :undoc-members:
+
+.. automodule:: tiki.reproducibility
+   :members:
+   :undoc-members:
+
+.. automodule:: tiki.benchmark
+   :members:
+   :undoc-members:
+```

@@ -1,27 +1,23 @@
 ---
 name: tiki-agent
-description: Drive a live TIKI (napari/ImageJ) microscopy session via MCP (`tiki-mcp`) with rigorous visual verification, safe read-only exploration, branch-and-compare workflows, and clean reproducible Python macros.
+description: Drive a live TIKI (napari/ImageJ) microscopy session via MCP (`tiki-mcp`) with scientific rigor, structured human collaboration, contract validation, lazy-safe sampling, working memory, and verified reproducible workflows.
 ---
 
 # TIKI Microscopy Agent Workflow
 
 Use this skill whenever driving a live TIKI microscopy session through the `tiki` MCP server (`tiki-mcp`).
 
-## Core Principles
+## Core Scientific Protocol
 
-1. **Inspect before acting:** Always start with `tiki_state(include_commands=True)` to inspect open windows, layer shapes/dtypes, axis roles (`TYX`, `ZYX`, `CZYX`), physical calibration (`steps`, `units`), and per-plane intensity percentiles (`stats`).
-2. **Navigate read-only first:** Use `tiki_view` to scrub Z/T slices (`axis_step={"Z": 5}`), toggle 2D/3D (`ndisplay`), adjust `contrast_limits` / `auto_contrast`, or change colormaps without requiring Python execution.
-3. **Always visually verify:** Use `tiki_snapshot`:
-   - `mode="canvas"` for the general view
-   - `mode="montage"` (`montage_slices=6`) to scan a 3D Z-stack or time-lapse in a single call
-   - `mode="side_by_side"` or `mode="contours"` to judge segmentation boundaries
-   - `bbox=[y0, x0, y1, x1]` or `roi_index=0` to zoom in at full pixel resolution
-   - `layers=["raw", "labels"]` to isolate specific channels or overlays
-4. **Checkpoint before branching:** Before testing segmentation or filtering pipelines, save a baseline with `tiki_checkpoint(action="save", name="raw")`. If you compare two methods, use `tiki_compare(layer_a=..., layer_b=...)` to report object counts, area distributions, and IoU/Dice or Pearson r.
-5. **Prefer least privilege:** Use `tiki_action` for standard `MacroAPI` operations (`filter`, `threshold`, `z_project`, `analyze_particles`, `find_maxima`, `edge_detection`, `morphology_labels`, `voronoi`, `math`, `resize`, `set_lut`, `set_scale`) before reaching for arbitrary Python in `tiki_exec`.
-6. **Collaborate with the user:** If a visual decision is ambiguous or manual ROI/point input would help, call `tiki_ask_user` to pause and ask the user directly inside TIKI.
-7. **Leave a clean, verified macro:** At the end of every analysis:
-   - Read the recorded macro with `tiki_macro(action="get")`
-   - Replace exploratory steps with a clean, commented script via `tiki_macro(action="replace", code=...)`
-   - Validate syntax and `tiki.*` calls with `tiki_macro(action="verify")` (and `run=True` on a clean checkpoint if appropriate)
-   - Present it to the user with `tiki_macro(action="open_editor")`
+1. **Inspect & recover context first:** Call `tiki_state()` and `tiki_memory(action="summary")` to inspect open windows, layer IDs/revisions, shapes, dtypes, axes (`TYX`, `ZYX`, `ZCYX`), physical calibration (`steps`, `units`), channel names, lazy status, saturation, autonomy mode, and prior decisions.
+2. **Load domain skills on demand:** Read `tiki://skills` and fetch only the relevant `tiki://skills/<slug>` resource (`nuclear-cellular-segmentation`, `fluorescence-microscopy`, `colocalization`, `calcium-imaging`, `voltage-imaging`, `image-quality-control`, `large-dataset-processing`, etc.) to minimize token cost.
+3. **Avoid unnecessary friction on routine actions:** Execute clear, unambiguous commands directly. Clarify consequential biological assumptions (unknown axes, missing calibration, channel ambiguity, border exclusion, batch execution) via `tiki_request_annotation`.
+4. **Preserve raw data & checkpoint:** Never overwrite raw layers. Save a baseline with `tiki_checkpoint(action="save", name="raw")` before branching.
+5. **Sample efficiently & inspect visually:**
+   - Use `tiki_snapshot(mode="sample", strategy="random")` for unbiased overview and `"high_variance"` / `"low_contrast"` / `"temporal_outliers"` / `"segmentation_disagreements"` / `"failure_cases"` for challenging regions without materializing lazy Dask/Zarr datasets.
+   - Pass any returned `tile_id` to `tiki_snapshot(tile_id=...)` for full-resolution crops.
+6. **Explore & collaborate visually:** Run `tiki_explore_parameters` on representative regions (reporting ground-truth vs. proxy metrics honestly) and launch `tiki_review_candidates` for side-by-side scientist review with difference maps and ranking. Never interpret a timeout as approval.
+7. **Validate contracts & verify reproducibility:**
+   - Validate invariants with `tiki_validate_contract`.
+   - Record accepted parameters, rejected approaches, and uncertainties in `tiki_memory` (never promote inferred hypotheses to `human_confirmed` without explicit human confirmation).
+   - Check manual edits (`tiki_macro(action="manual_interventions")`), verify fresh replay (`tiki_macro(action="replay")`), and export provenance (`manifest` / `draft_methods` / `export_python`).

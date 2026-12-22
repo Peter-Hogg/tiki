@@ -1,0 +1,18 @@
+{
+  "analysis": "fluorescence_quantification",
+  "input": {
+    "calibration_required": true,
+    "forbid_nonfinite": true,
+    "max_saturated_frac": 0.005
+  },
+  "constraints": {
+    "preserve_original": true,
+    "preserve_calibration": true,
+    "forbid_lossy_conversion": true
+  },
+  "validation": {
+    "require_nonempty_results": true,
+    "require_visual_review": true,
+    "require_recorded_macro": true
+  }
+}

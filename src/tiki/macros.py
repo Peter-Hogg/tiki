@@ -95,6 +95,12 @@ class MacroAPI:
         """Titles of the open image windows, in opening order."""
         return [v.title for v in self._app.windows.viewers]
 
+    def activate(self, window) -> str:
+        """Make ``window`` (title or index) the active image window and return its title."""
+        viewer = self.viewer(window)
+        self._app.windows.set_active(viewer)
+        return viewer.title
+
     def viewer(self, window=None):
         if window is None:
             viewer = self._app.windows.active
@@ -395,12 +401,12 @@ class MacroAPI:
             plane = np.asarray(image.data)[..., :3].mean(-1) if image.rgb else np.asarray(image.data)
             out = ops.segment(plane, lower, upper, split=split, min_size=min_size)
             geom = axes_mod.geometry(image)
-            meta = {}
+            meta = {'axes': info.to_dict()}
         elif scope == nd.PLANE:
             (block,) = nd.blocks(info, shape, index, nd.PLANE, False)
             out = ops.segment(np.asarray(data[block]), lower, upper, split=split, min_size=min_size)
             geom = axes_mod.geometry(image, ndim=2)
-            meta = {}
+            meta = {'axes': axes_mod.fit(info, out.shape).to_dict()}
         elif scope == nd.VOLUME:
             (block,) = nd.blocks(info, shape, index, nd.VOLUME, True)
             vol = np.asarray(data[block])
@@ -557,6 +563,296 @@ class MacroAPI:
         from . import fft_noise
 
         return fft_noise.run_remove_nans(self._app, self.viewer(), self.layer(), radius=radius, whole_stack=whole_stack)
+
+    def auto_threshold(
+        self,
+        method: str = 'Otsu',
+        scope: str = 'plane',
+        split: bool = True,
+        connect_z: bool = False,
+        min_size: int = 0,
+        dark_background: bool = True,
+    ):
+        """Auto-threshold the active image by an ImageJ method ('Otsu', 'Li', 'Triangle', 'Yen', 'IsoData', 'Mean', 'Minimum', 'Percentile', 'Default')."""
+        from . import nd, ops
+        from . import roi as roi_mod
+        from .threshold import _RgbAsGray
+
+        viewer, image = self.viewer(), self.layer()
+        info = axes_mod.get(image)
+        if info.index('C') is not None:
+            raise ValueError('split the channels first and threshold one channel')
+        canonical = {m.lower(): m for m in ops.THRESHOLD_METHODS}
+        key = canonical.get(str(method).strip().lower())
+        if key is None:
+            raise ValueError(f'unknown threshold method {method!r}; valid: {ops.THRESHOLD_METHODS}')
+
+        data = _RgbAsGray(image.data) if image.rgb else image.data
+        shape = tuple(data.shape[: image.ndim])
+        index = roi_mod.current_index(viewer, image)
+        if image.ndim == 2:
+            sample = np.asarray(image.data)[..., :3].mean(-1) if image.rgb else np.asarray(image.data)
+        elif scope == nd.PLANE:
+            (block,) = nd.blocks(info, shape, index, nd.PLANE, False)
+            sample = np.asarray(data[block])
+        elif scope == nd.VOLUME:
+            (block,) = nd.blocks(info, shape, index, nd.VOLUME, True)
+            sample = np.asarray(data[block])
+        else:
+            sample = np.asarray(data[index[:-2]])
+        finite = np.asarray(sample, dtype=np.float64)
+        finite = finite[np.isfinite(finite)]
+        if finite.size == 0:
+            raise ValueError('no finite pixel values to threshold')
+        thr = float(ops.auto_threshold(finite, method=key))
+        lo = thr if dark_background else float(np.min(finite))
+        hi = float(np.max(finite)) if dark_background else thr
+        return self.threshold(lo, hi, scope=scope, split=split, connect_z=connect_z, min_size=min_size)
+
+    def watershed(self, min_distance: float = 5.0, fill_holes: bool = True, three_d: bool = True):
+        """Split touching objects in the active Labels layer using calibrated distance-transform watershed."""
+        from napari.layers import Labels
+
+        from . import ops
+
+        viewer = self.viewer()
+        layer = self._app.labels_layer(viewer)
+        info = axes_mod.get(layer)
+        zr = axes_mod.z_ratio(info) if three_d else 1.0
+        if layer.ndim == 2 or (layer.ndim == 3 and three_d):
+            out = ops.watershed_labels(np.asarray(layer.data), min_distance=float(min_distance), z_ratio=zr, fill_holes=bool(fill_holes))
+        else:
+            out = ops.map_planes(
+                lambda p: ops.watershed_labels(p, min_distance=float(min_distance), z_ratio=1.0, fill_holes=bool(fill_holes)),
+                layer.data,
+            )
+        new_layer = Labels(
+            out.astype(np.int32, copy=False),
+            name=f'{layer.name} watershed',
+            opacity=0.6,
+            metadata={'axes': info.to_dict()},
+            **axes_mod.geometry(layer),
+        )
+        viewer.add_layer(new_layer)
+        viewer.layers.selection.active = new_layer
+        if hasattr(self._app, 'push_undo_layer'):
+            self._app.push_undo_layer('Watershed', viewer, new_layer)
+        self._app.reapply_tool(viewer)
+        return new_layer
+
+    def fill_holes(self):
+        """Fill interior holes in the active Labels layer (non-destructive, adds a new calibrated Labels layer)."""
+        from napari.layers import Labels
+
+        from . import ops
+
+        viewer = self.viewer()
+        layer = self._app.labels_layer(viewer)
+        info = axes_mod.get(layer)
+        if layer.ndim == 2:
+            out = ops.fill_holes_labels(np.asarray(layer.data))
+        else:
+            out = ops.map_planes(ops.fill_holes_labels, layer.data)
+        new_layer = Labels(
+            out.astype(np.int32, copy=False),
+            name=f'{layer.name} filled',
+            opacity=0.6,
+            metadata={'axes': info.to_dict()},
+            **axes_mod.geometry(layer),
+        )
+        viewer.add_layer(new_layer)
+        viewer.layers.selection.active = new_layer
+        if hasattr(self._app, 'push_undo_layer'):
+            self._app.push_undo_layer('Fill Holes', viewer, new_layer)
+        self._app.reapply_tool(viewer)
+        return new_layer
+
+    def clear_border_labels(self):
+        """Remove objects touching the spatial image border from the active Labels layer."""
+        from napari.layers import Labels
+        from skimage import segmentation as sk_seg
+
+        from . import ops
+
+        viewer = self.viewer()
+        layer = self._app.labels_layer(viewer)
+        info = axes_mod.get(layer)
+
+        def _clear_one(plane: np.ndarray) -> np.ndarray:
+            arr = np.asarray(plane)
+            if not np.any(arr):
+                return np.zeros(arr.shape, dtype=np.int32)
+            cleaned = sk_seg.clear_border(arr)
+            return sk_seg.relabel_sequential(cleaned)[0].astype(np.int32)
+
+        if layer.ndim == 2:
+            out = _clear_one(np.asarray(layer.data))
+        else:
+            out = ops.map_planes(_clear_one, layer.data)
+        new_layer = Labels(
+            out.astype(np.int32, copy=False),
+            name=f'{layer.name} no-border',
+            opacity=0.6,
+            metadata={'axes': info.to_dict()},
+            **axes_mod.geometry(layer),
+        )
+        viewer.add_layer(new_layer)
+        viewer.layers.selection.active = new_layer
+        if hasattr(self._app, 'push_undo_layer'):
+            self._app.push_undo_layer('Clear Border Labels', viewer, new_layer)
+        self._app.reapply_tool(viewer)
+        return new_layer
+
+    def split_channels(self) -> list[str]:
+        """Split a multichannel image along its C axis into separate calibrated channel layers."""
+        self._app.split_channels()
+        return self.layers('image')
+
+    # -- human-in-the-loop annotation helpers --------------------------------
+
+    def summarize_annotation_intensities(
+        self,
+        request_id: str | None = None,
+        window=None,
+        layer=None,
+        patch_radius: int = 2,
+    ) -> dict:
+        """Sample image intensities at human foreground/background annotations and suggest a threshold."""
+        from . import hitl
+
+        return hitl.summarize_annotation_intensities(
+            self._app, request_id=request_id, window=window, layer=layer, patch_radius=patch_radius
+        )
+
+    def apply_object_feedback(
+        self,
+        request_id: str | None = None,
+        labels_layer=None,
+        window=None,
+        min_distance: float = 4.0,
+        output_name: str | None = None,
+    ) -> dict:
+        """Apply human object classifications/annotations (drop FPs, local watershed split on merges, merge splits)."""
+        from . import hitl
+
+        return hitl.apply_object_feedback(
+            self._app,
+            request_id=request_id,
+            labels_layer=labels_layer,
+            window=window,
+            min_distance=min_distance,
+            output_name=output_name,
+        )
+
+    def filter_objects_by_examples(
+        self,
+        request_id: str | None = None,
+        labels_layer=None,
+        image_layer=None,
+        window=None,
+        confidence_margin: float = 0.15,
+        apply_filter: bool = True,
+        output_name: str | None = None,
+    ) -> dict:
+        """Train a fast few-shot regionprops filter from human positive vs negative examples and rank uncertain objects."""
+        from . import hitl
+
+        return hitl.filter_objects_by_examples(
+            self._app,
+            request_id=request_id,
+            labels_layer=labels_layer,
+            image_layer=image_layer,
+            window=window,
+            confidence_margin=confidence_margin,
+            apply_filter=apply_filter,
+            output_name=output_name,
+        )
+
+    def annotations_to_reference_mask(
+        self,
+        request_id: str | None = None,
+        window=None,
+        labels_layer=None,
+        output_name: str | None = None,
+        point_radius: int = 4,
+    ) -> dict:
+        """Convert human point/ROI annotations or classified objects into a calibrated reference Labels layer."""
+        from . import hitl
+
+        return hitl.annotations_to_reference_mask(
+            self._app,
+            request_id=request_id,
+            window=window,
+            labels_layer=labels_layer,
+            output_name=output_name,
+            point_radius=point_radius,
+        )
+
+    def select_uncertain_objects(
+        self,
+        labels_layer=None,
+        image_layer=None,
+        compare_layer=None,
+        window=None,
+        max_objects: int = 12,
+    ) -> dict:
+        """Prioritize the most informative / uncertain objects (merges, outliers, dim, disagreements) for human review."""
+        from . import hitl
+
+        return hitl.select_uncertain_objects(
+            self._app,
+            labels_layer=labels_layer,
+            image_layer=image_layer,
+            compare_layer=compare_layer,
+            window=window,
+            max_objects=max_objects,
+        )
+
+    def highlight_objects(
+        self,
+        label_ids: list[int] | None = None,
+        bbox: list[int] | None = None,
+        labels_layer=None,
+        window=None,
+        axis_step: dict[str, int] | None = None,
+        clear: bool = False,
+        zoom: bool = True,
+    ) -> dict:
+        """Draw temporary numbered callout markers or a focus bounding box on the napari canvas."""
+        from . import hitl
+
+        return hitl.highlight_objects(
+            self._app,
+            label_ids=label_ids,
+            bbox=bbox,
+            labels_layer=labels_layer,
+            window=window,
+            axis_step=axis_step,
+            clear=clear,
+            zoom=zoom,
+        )
+
+    def export_annotations(
+        self,
+        path: str | Path,
+        fmt: str = 'geojson',
+        request_id: str | None = None,
+        labels_layer=None,
+        window=None,
+        point_radius: int = 4,
+    ) -> dict:
+        """Export human annotations and object classifications to GeoJSON, CSV, or calibrated Labels TIFF."""
+        from . import hitl
+
+        return hitl.export_annotations(
+            self._app,
+            path,
+            fmt=fmt,
+            request_id=request_id,
+            labels_layer=labels_layer,
+            window=window,
+            point_radius=point_radius,
+        )
 
     def bandpass_filter(
         self,

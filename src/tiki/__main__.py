@@ -43,10 +43,44 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--agent-bridge', action='store_true',
                         help='enable the local Agent Bridge for MCP / external AI agents')
     parser.add_argument('--headless', action='store_true',
-                        help='run offscreen without showing GUI windows (useful with --agent-bridge)')
+                        help='run offscreen without showing GUI windows (useful with --agent-bridge or --run-macro)')
     parser.add_argument('--no-focus', action='store_true',
                         help='open and update windows without stealing OS keyboard focus')
+    parser.add_argument('--run-macro', metavar='SCRIPT',
+                        help='run a saved TIKI Python macro headlessly on the given file(s) or folder and exit')
+    parser.add_argument('--output-dir', metavar='DIR',
+                        help='output directory for --run-macro results CSV and optional saved TIFFs')
+    parser.add_argument('--results-csv', metavar='PATH',
+                        help='explicit CSV path for saving Results table after --run-macro')
+    parser.add_argument('--pattern', default='*',
+                        help='filename glob pattern when --run-macro targets a folder (default: *)')
+    parser.add_argument('--recursive', action='store_true',
+                        help='recurse into subfolders when --run-macro targets a folder')
+    parser.add_argument('--auto-save', action='store_true',
+                        help='save the resulting active layer as calibrated TIFF in --output-dir')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='optional deterministic random seed (Python + NumPy) for --run-macro')
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.run_macro:
+        import json
+
+        from . import reproducibility
+
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        os.environ['TIKI_NO_FOCUS'] = '1'
+        summary = reproducibility.run_workflow_cli(
+            args.run_macro,
+            list(args.files),
+            output_dir=args.output_dir,
+            results_csv=args.results_csv,
+            pattern=args.pattern,
+            recursive=args.recursive,
+            auto_save=args.auto_save,
+            seed=args.seed,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0 if summary.get('ok') else 1
 
     if args.headless:
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')

@@ -58,28 +58,73 @@ TIKI ships a zero-dependency stdio MCP server (`tiki-mcp`, or
 | Tool | Permission tier | What it does |
 |---|---|---|
 | `tiki_state` | Read-only | Inspect open windows, layers (shapes, dtypes, axes, physical scale/units, contrast, **per-plane intensity percentiles/stats**, label counts), ROIs, checkpoints, Results summary, Macro Recorder status, and auto-generated `MacroAPI` signatures (`include_commands=True`). |
-| `tiki_snapshot` | Read-only | Capture a PNG snapshot in `canvas`, `contours` (crisp 1px label outlines), `side_by_side` (raw vs. contours), or `montage` (Z/T stack strip) mode, with optional `bbox` / `roi_index` pixel crops and `layers` isolation. |
+| `tiki_snapshot` | Read-only | Capture a PNG snapshot in `canvas`, `contours`, `side_by_side`, `montage`, or lazy-safe `sample` contact-sheet mode (`uniform`, `random`, `representative`, `high_variance`, `low_contrast`, `temporal_outliers`, `segmentation_disagreements`, `failure_cases`, `z_montage`, `t_montage`), with `bbox` / `roi_index` / `tile_id` full-resolution crops and `layers` isolation. |
 | `tiki_view` | Read-only | Safe UI navigation: switch windows, scrub Z/T sliders (`axis_step` / `step`), toggle 2D/3D (`ndisplay`), adjust layer visibility/opacity/contrast/colormap, or reset camera view. |
 | `tiki_results` | Read-only (`get`) | Read the full Results table (columns, physical units, rows, and Mean/SD/Min/Max summary) or clear it. |
-| `tiki_compare` | Read-only | Quantitatively compare two `Labels` layers (object counts, area distributions, foreground IoU/Dice) or two `Image` layers (MAE, RMSE, Pearson *r*). |
-| `tiki_action` | TIKI API Only | Call whitelisted `MacroAPI` operations (`filter`, `threshold`, `z_project`, `analyze_particles`, `find_maxima`, `edge_detection`, `morphology_labels`, `voronoi`, `math`, `resize`, `set_lut`, `set_scale`, etc.) without arbitrary Python execution. Returns a state diff and records a clean macro line. |
+| `tiki_compare` | Read-only | Quantitatively compare two `Labels` layers (object counts, area distributions, foreground IoU/Dice, Hungarian instance F1, split/merge errors, boundary F1 — distinguishing inter-layer agreement from ground truth) or two `Image` layers (MAE, RMSE, Pearson *r*). |
+| `tiki_action` | TIKI API Only | Call whitelisted `MacroAPI` operations (`filter`, `threshold`, `auto_threshold`, `watershed`, `fill_holes`, `clear_border_labels`, `split_channels`, `z_project`, `analyze_particles`, `find_maxima`, `edge_detection`, `morphology_labels`, `voronoi`, `math`, `resize`, `remove_nans`, `remove_outliers`, `bandpass_filter`, `set_lut`, `set_scale`, etc.) with optional `window` & `expected_revision` guards and self-correcting parameter signature errors. |
 | `tiki_checkpoint` | Read-only (`save`/`list`) / API (`restore`) | Save and restore named snapshots of layers, ROIs, and Results to branch and compare pipelines. |
 | `tiki_exec` | Full Python | Run Python inside TIKI with `tiki` (`MacroAPI`) and `np` in a persistent session namespace (configurable `timeout` up to 300s). Returns a state diff and records successful steps. |
-| `tiki_macro` | Read-only (`get`/`verify`) / Edit | Get, append, replace, clear, **verify** (AST syntax + `MacroAPI` check + optional clean-room `run=True`), open in the **Macro Editor**, or save the recorded macro. |
-| `tiki_ask_user` | Interactive | Prompt the user inside TIKI with a question, quick-choice buttons, or request to draw/adjust ROIs before continuing. |
+| `tiki_macro` | Read-only (`get`/`verify`/`distill`/`manifest`/`draft_methods`/`manual_interventions`/`branches`) / Edit | Read, edit, save, distill clean macros from the ledger (`distill`), verify syntax & unbound variables (`verify`), fresh-replay with numeric Results comparison (`replay`), export executable Python or full reproducibility bundles (`export_bundle`), draft Methods, inspect manual interventions, and manage analysis branches. |
+| `tiki_ask_user` | Interactive | Simple synchronous prompt to the user inside TIKI (prefer `tiki_request_annotation` for non-blocking structured feedback). |
+| `tiki_request_annotation` | Interactive | Non-blocking structured request for points, ROIs, background/artefact marks, mask corrections, per-object classification (`request_type="classify_objects"` with `labels_layer`/`label_ids`), boundary reviews, batch approval, or clarifying assumptions. Returns an async `request_id`; timeouts NEVER count as approval. |
+| `tiki_review_candidates` | Interactive | Launch a non-modal side-by-side candidate comparison window with synchronized zoom/pan, adjustable in-place overlay opacity, disagreement map, object summaries, ranking, accept, and reject-all controls (zero array duplication). |
+| `tiki_get_feedback` | Read-only | Retrieve persistent feedback requests and structured annotations (surviving agent disconnects/reconnects) with automatic stale-revision detection. |
+| `tiki_validate_contract` | Read-only | Validate JSON/YAML scientific contracts (or built-in templates) separating `hard_requirement`, `scientific_assumption`, `diagnostic_warning`, and `human_review_required` findings (explicitly reporting `inspected_scope`). |
+| `tiki_memory` | Read-only / Log | Persistent scientific working memory (`summary`, `get`, `add`, `confirm`, `markdown`, `export`) enforcing epistemic boundaries between `agent_inferred` and `human_confirmed` entries. |
+| `tiki_explore_parameters` | Read-only / API | Budgeted parameter exploration (grid, seeded random, explicit) with intermediate caching, ground-truth instance metrics (including split/merge & boundary F1) or explicitly labeled proxy diagnostics, held-out validation, and numbered candidate galleries. |
 | `tiki_undo` | Edit | Undo the last undoable action in TIKI (`Edit → Undo`). |
 
 ### MCP Resources & Prompts
 
-`tiki-mcp` also exposes standard MCP resources and workflow prompts:
+`tiki-mcp` exposes standard MCP resources (including on-demand domain skills served directly from TIKI's version-controlled library) and workflow prompts:
 
-- **Resources:** `tiki://state` (live JSON), `tiki://macro` (recorded Python),
-  `tiki://results.csv` (CSV export), `tiki://api` (auto-generated `MacroAPI` &
-  `tiki.ops` reference).
-- **Prompts:** `segment_and_measure`, `inspect_and_enhance`,
-  `colocalization_analysis`, `cleanup_and_verify_macro`.
-- **Agent Skill:** A ready-to-use `SKILL.md` for Antigravity / Claude / Cursor
-  is included at `docs/skills/tiki-agent/SKILL.md`.
+- **Resources:**
+  - `tiki://state` (live JSON), `tiki://macro` (recorded Python), `tiki://results.csv` (CSV export), `tiki://api` (auto-generated `MacroAPI` & `tiki.ops` reference)
+  - `tiki://protocol` (default 11-step scientific protocol), `tiki://skills` (index of 12 domain skills), `tiki://skills/<slug>` (on-demand Markdown skills: `general-microscopy`, `fluorescence-microscopy`, `nuclear-cellular-segmentation`, `particle-puncta-analysis`, `colocalization`, `calcium-imaging`, `voltage-imaging`, `longitudinal-registration`, `image-quality-control`, `large-dataset-processing`, `statistical-interpretation`, `workflow-reproducibility`)
+  - `tiki://memory` (distilled working memory JSON), `tiki://feedback` (persistent human feedback JSON), `tiki://workflow/manifest` (provenance manifest JSON)
+- **Prompts:** `scientific_protocol`, `load_skill`, `segment_and_measure`, `compare_segmentation_candidates`, `inspect_and_enhance`, `colocalization_analysis`, `cleanup_and_verify_macro`, `validate_and_export_workflow`.
+- **Optional workspace integrations:** Ready-to-copy templates are provided at `docs/examples/AGENTS.md`, `docs/examples/CLAUDE.md`, `docs/examples/contracts/`, and `docs/examples/human-agent-workflows.md`.
+
+### Scientific Autonomy Modes, Resource Budgets & Structured Error Recovery
+
+Execution permissions (`Read-Only`, `TIKI API Only`, `Full Python`) are kept strictly separate from **Scientific Autonomy** (`Plugins → Scientific Autonomy`: `Assistant`, `Collaborative`, `Autonomous`, `Research`) and local resource budgets (`max_runtime_s`, `max_ram_mb`, `max_gpu_mb`, `max_candidates`, `max_snapshot_size`, `max_output_mb`).
+
+All Agent Bridge errors include a structured `error_detail` payload with machine-readable recovery codes (`AXIS_MISMATCH`, `CALIBRATION_MISSING`, `CHANNEL_AMBIGUOUS`, `MEMORY_BUDGET_EXCEEDED`, `INVALID_LABELS`, `STALE_REVISION`, `INCOMPATIBLE_DIMENSIONS`, `NONFINITE_VALUES`, `LOSSY_CONVERSION`, `MANUAL_REVIEW_REQUIRED`, `RESOURCE_BUDGET_EXCEEDED`, etc.), current session state, expected vs. actual values, corrective actions, and preserved underlying exception details.
+
+### Atomic Pipelines, Rollback, Auto-Baselines & Headless CLI Replay
+
+- **Multi-step safe pipelines (`tiki_action(steps=[...])`):** Execute a full segmentation/measurement chain in a single MCP round-trip with upfront validation, explicit `window` targeting, `expected_revision` concurrency guards, and automatic rollback (`rollback_on_error=True`) if any step fails.
+- **Opt-in rollback on `tiki_exec` errors:** Pass `rollback_on_error=True` to `tiki_exec` so Python exceptions mid-script automatically restore the viewer's layers, ROIs, Results, and macro recorder instead of leaving partial mutations behind.
+- **Automatic pre-mutation baselines:** TIKI automatically snapshots each window's untouched initial state before the first mutation (within configured lazy/memory budgets), so `tiki_macro(action="replay")` works cleanly even if the agent did not manually save a `'raw'` checkpoint.
+- **Checkpoint-aware distillation & approval-gated batch runs:** `tiki_macro(action="distill", apply=True)` drops failed calls, undone steps, and exploratory branches reverted via `tiki_checkpoint(action="restore")`. `tiki_macro(action="batch_run", input_dir=..., output_dir=...)` applies the verified workflow to a folder after checking `batch_safe` / unbound names and enforcing pre-approval in `Assistant` / `Collaborative` modes.
+- **Headless CLI workflow replay:** Any exported `workflow.py` (or `export_bundle` folder) can be replayed offline without a GUI:
+
+```bash
+tiki --headless --run-macro workflow.py ./dataset_folder --output-dir ./replayed_outputs --seed 42
+```
+
+### Human-in-the-Loop Annotation Helpers & Exports
+
+- **Annotation-to-action helpers (`tiki_action`):**
+  - `summarize_annotation_intensities(request_id)` samples image intensities at human foreground/background/artefact clicks or ROIs and suggests an optimal starting threshold with SNR and separation margin.
+  - `apply_object_feedback(request_id)` drops `false_positive`/`artefact` objects, runs local watershed splitting only on `merged_objects`, and merges `split_object` groups into a new calibrated `Labels` layer.
+  - `filter_objects_by_examples(request_id)` trains a fast zero-dependency few-shot classifier on `regionprops` features from human positive vs. negative examples and returns ranked `uncertain_ids` for active learning.
+  - `annotations_to_reference_mask(request_id)` converts human points/ROIs or classified objects into a calibrated reference `Labels` layer for `tiki_explore_parameters(reference_layer=...)`.
+- **Active-learning triage & visual callouts:** `select_uncertain_objects()` (also used automatically by `tiki_request_annotation(request_type="classify_objects")` when `label_ids` is omitted) prioritizes potential merges, size outliers, dim objects, and candidate disagreements; `highlight_objects()` draws temporary numbered callout rings / focus boxes on the napari canvas.
+- **Zero-setup `HumanFeedbackWindow` ergonomics:** `auto_arm=True` automatically creates and selects color-coded napari annotation layers (`TIKI Annotation: ...`) in drawing mode, auto-captures drawn points/ROIs on Submit, supports click-to-zoom on flagged objects, and provides single-key triage shortcuts (`1` positive, `2` FP, `3` merged, `4` split, `5` artefact, `U` uncertain, `Space` next).
+- **Standard annotation exports:** Export human points, ROIs, object classifications, and masks to `geojson`, `csv`, or calibrated `labels_tiff` via `tiki_get_feedback(export_path=..., export_format=...)`, `tiki_action(method="export_annotations", ...)`, or the **Export…** button in `HumanFeedbackWindow`.
+- **1-Click Local MCP Setup & Toolbar Send Selection:** Open **Plugins ▸ Setup MCP Client…** (or right-click the **Agent** pill) to configure **Claude Desktop**, **Codex**, **Cursor**, **Antigravity**, or **VS Code** over 100% local `stdio` MCP (with automatic `.bak` backups). While the bridge is running, the toolbar **Send Selection** pill sends your active ROI/Points/label straight into `tiki_state()['live_focus']` and copies a compact pointer to the clipboard.
+
+### Headless Scientific Benchmark Harness
+
+Run deterministic local ablation benchmarks (zero paid API keys required):
+
+```bash
+python benchmarks/run_example_benchmark.py
+```
+
+See `src/tiki/benchmark.py` for synthetic ground-truth datasets (`nuclei_2d_touching`, `nuclei_3d_anisotropic`, `multichannel_qc_trap`, `large_lazy_dask`), ablation toggles (`AblationConfig`), and custom local/frontier LLM adapter integration.
 
 ## Agent Activity Log & Tiered Permissions
 

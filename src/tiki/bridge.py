@@ -30,6 +30,7 @@ from typing import Any
 import numpy as np
 
 from . import focus as focus_mod
+from .bridge_scientific import ScientificBridgeMixin
 
 
 PERMISSION_MODES = ('readonly', 'api', 'exec')
@@ -37,6 +38,11 @@ PERMISSION_MODES = ('readonly', 'api', 'exec')
 SAFE_API_METHODS: tuple[str, ...] = (
     'filter',
     'threshold',
+    'auto_threshold',
+    'watershed',
+    'fill_holes',
+    'clear_border_labels',
+    'split_channels',
     'z_project',
     'analyze_particles',
     'find_maxima',
@@ -46,12 +52,23 @@ SAFE_API_METHODS: tuple[str, ...] = (
     'math',
     'resize',
     'convolve',
+    'remove_nans',
+    'remove_outliers',
+    'bandpass_filter',
     'set_lut',
     'set_scale',
     'add_roi',
     'rois_from_labels',
     'measure',
     'measure_rows',
+    'activate',
+    'summarize_annotation_intensities',
+    'apply_object_feedback',
+    'filter_objects_by_examples',
+    'annotations_to_reference_mask',
+    'select_uncertain_objects',
+    'highlight_objects',
+    'export_annotations',
     'open',
     'save_tiff',
 )
@@ -167,6 +184,10 @@ def _layer_data_fingerprint(layer: Any) -> str | None:
 class BridgeError(RuntimeError):
     """Raised when the TIKI Agent Bridge returns an error."""
 
+    def __init__(self, message: str, *, structured: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.structured = structured
+
 
 class BridgeNotRunningError(BridgeError):
     """Raised when no TIKI Agent Bridge socket is reachable."""
@@ -259,7 +280,7 @@ def _encode_png(rgb_or_rgba: np.ndarray, max_size: int = 1024) -> tuple[bytes, i
         if max_size and max_size > 0 and max(img.size) > max_size:
             img.thumbnail((int(max_size), int(max_size)), PilImage.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format='PNG', optimize=True)
+        img.save(buf, format='PNG', compress_level=1)
         w, h = img.size
         return buf.getvalue(), w, h
     except Exception:
@@ -349,14 +370,32 @@ def _extract_layer_2d_plane(layer: Any, viewer: Any) -> np.ndarray:
     return _extract_2d_plane(data, step, is_rgb=is_rgb)
 
 
+_STATS_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
 def _compute_image_stats(layer, viewer) -> dict[str, Any] | None:
-    """Fast intensity summary on the active 2D plane of an Image layer."""
+    """Fast cached intensity summary on the active 2D plane of an Image layer."""
     data = getattr(layer, 'data', None)
     if data is None or not hasattr(data, 'shape') or data.size == 0:
         return None
     try:
+        meta = getattr(layer, 'metadata', None) or {}
+        rev = int(meta.get('tiki_revision', 0))
+        step = tuple(int(s) for s in viewer.dims.current_step) if viewer is not None and hasattr(viewer, 'dims') else ()
+        cache_key = (id(data), getattr(data, 'shape', ()), rev, step)
+        cached = _STATS_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
         plane = _extract_layer_2d_plane(layer, viewer)
-        arr = np.asarray(plane, dtype=np.float64)
+        # Fast strided subsample for large planes (>250k elements) so tiki_state stays <5ms
+        raw_arr = np.asarray(plane)
+        if raw_arr.size > 262_144 and raw_arr.ndim >= 2:
+            stride = max(1, int(np.ceil(np.sqrt(raw_arr.size / 262_144))))
+            sample = raw_arr[::stride, ::stride]
+        else:
+            sample = raw_arr
+        arr = np.asarray(sample, dtype=np.float64)
         finite = arr[np.isfinite(arr)]
         if finite.size == 0:
             return None
@@ -378,7 +417,10 @@ def _compute_image_stats(layer, viewer) -> dict[str, Any] | None:
         if orig_dtype is not None and np.issubdtype(orig_dtype, np.integer):
             dtype_max = float(np.iinfo(orig_dtype).max)
             stats['saturated_frac'] = float(np.count_nonzero(finite >= dtype_max) / finite.size)
-        return stats
+        if len(_STATS_CACHE) >= 64:
+            _STATS_CACHE.pop(next(iter(_STATS_CACHE)))
+        _STATS_CACHE[cache_key] = stats
+        return dict(stats)
     except Exception:
         return None
 
@@ -521,7 +563,7 @@ def _crop_rgb(arr: np.ndarray, bbox: list[int] | tuple[int, int, int, int]) -> n
 # ------------------------------------------------------------------ server
 
 
-class AgentBridge:
+class AgentBridge(ScientificBridgeMixin):
     """User-only local JSON-RPC server attached to a running :class:`Tiki` app."""
 
     ACTIVE_TIMEOUT_S = 60.0
@@ -558,10 +600,28 @@ class AgentBridge:
         self._activity: deque[dict[str, Any]] = deque(maxlen=200)
         existing_ledger = getattr(app, 'ledger', None)
         self._ledger: SessionLedger = existing_ledger if existing_ledger is not None else SessionLedger()
+        from . import autonomy as autonomy_mod
+        from . import interaction as inter_mod
+        from . import memory as memory_mod
+        from . import reproducibility as repro_mod
+        from . import sampling as sampling_mod
+
+        self._feedback_store = getattr(app, 'feedback_store', None) or inter_mod.FeedbackStore(
+            session_id=self._ledger.session_id, ledger=self._ledger
+        )
+        self._memory = getattr(app, 'analysis_memory', None) or memory_mod.AnalysisMemory(
+            session_id=self._ledger.session_id,
+            ledger=self._ledger,
+            feedback_store=self._feedback_store,
+        )
+        self._branches = getattr(app, 'branch_manager', None) or repro_mod.BranchManager()
+        self._autonomy = getattr(app, 'autonomy_config', None) or autonomy_mod.AutonomyConfig()
+        self._tile_registry = sampling_mod.TileRegistry()
         self._unrecorded_mutations: list[dict[str, Any]] = []
         self._verified_macro_hash: str | None = None
         self._activity_seq = 0
         self._checkpoints: dict[str, dict[str, Any]] = {}
+        self._auto_baselines: dict[str, dict[str, Any]] = {}
         self._checkpoint_dir: tempfile.TemporaryDirectory | None = None
         mem_cfg = getattr(app, 'memory_settings', None)
         self._checkpoint_max_bytes: int = (
@@ -844,6 +904,9 @@ class AgentBridge:
         for cp in list(self._checkpoints.values()):
             self._cleanup_checkpoint_entry(cp)
         self._checkpoints.clear()
+        for cp in list(self._auto_baselines.values()):
+            self._cleanup_checkpoint_entry(cp)
+        self._auto_baselines.clear()
         if self._checkpoint_dir is not None:
             try:
                 self._checkpoint_dir.cleanup()
@@ -891,7 +954,26 @@ class AgentBridge:
             result = self.handle(method, params)
             return {'id': req_id, 'ok': True, 'result': result}
         except Exception as exc:
-            return {'id': req_id, 'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+            from . import errors as err_mod
+
+            active = self.app.windows.active
+            cur_state = {
+                'active_window': active.title if active is not None else None,
+                'windows': [v.title for v in self.app.windows.viewers],
+                'permission_mode': self._permission_mode,
+                'autonomy_mode': self._autonomy.mode,
+            }
+            structured = err_mod.classify_exception(
+                exc,
+                current_state=cur_state,
+                method=locals().get('method'),
+            ).to_dict()
+            return {
+                'id': req_id,
+                'ok': False,
+                'error': f'{type(exc).__name__}: {exc}',
+                'error_detail': structured,
+            }
 
     # -- permissions, state diff & activity logging ---------------------------
 
@@ -998,6 +1080,11 @@ class AgentBridge:
             first = str(params.get('code', '')).strip().splitlines()[0] if params.get('code') else ''
             return first[:72] + ('…' if len(first) > 72 else '')
         if method == 'action':
+            steps = params.get('steps')
+            if isinstance(steps, list) and steps:
+                names = [str(s.get('method', '?')) for s in steps[:4] if isinstance(s, dict)]
+                suffix = f', +{len(steps) - 4}' if len(steps) > 4 else ''
+                return f'pipeline[{len(steps)}]: ' + ' -> '.join(names) + suffix
             m = params.get('method', '')
             kw = params.get('params') or {}
             args_str = ', '.join(f'{k}={v!r}' for k, v in list(kw.items())[:4])
@@ -1025,6 +1112,18 @@ class AgentBridge:
             comment = params.get('comment')
             return f'# {comment}\n{code}' if comment else code
         if method == 'action':
+            steps = params.get('steps')
+            if isinstance(steps, list) and steps:
+                lines = []
+                for step in steps:
+                    if isinstance(step, dict):
+                        m = step.get('method', '')
+                        kw = step.get('params') or {}
+                        args_repr = ', '.join(f'{k}={v!r}' for k, v in kw.items())
+                        lines.append(f'tiki.{m}({args_repr})')
+                body = '\n'.join(lines)
+                comment = params.get('comment')
+                return f'# {comment}\n{body}' if comment else body
             m = params.get('method', '')
             kw = params.get('params') or {}
             args_repr = ', '.join(f'{k}={v!r}' for k, v in kw.items())
@@ -1085,7 +1184,7 @@ class AgentBridge:
         }
         self._activity.append(entry)
         action_name = (
-            f"action:{params.get('method', '')}"
+            ('action:pipeline' if params.get('steps') else f"action:{params.get('method', '')}")
             if method == 'action'
             else method
         )
@@ -1138,6 +1237,15 @@ class AgentBridge:
             'compare': self._handle_compare,
             'ask_user': self._handle_ask_user,
             'activity': self._handle_activity,
+            'request_annotation': self._handle_request_annotation,
+            'review_objects': self._handle_review_objects,
+            'review_candidates': self._handle_review_candidates,
+            'get_feedback': self._handle_get_feedback,
+            'validate_contract': self._handle_validate_contract,
+            'memory': self._handle_memory,
+            'explore_parameters': self._handle_explore_parameters,
+            'workflow': self._handle_workflow,
+            'autonomy': self._handle_autonomy,
         }
         fn = handlers.get(method)
         if fn is None:
@@ -1218,6 +1326,11 @@ class AgentBridge:
             info['contrast_limits'] = [float(x) for x in layer.contrast_limits]
             info['colormap'] = getattr(layer.colormap, 'name', str(layer.colormap))
             info['rgb'] = bool(layer.rgb)
+            info['lazy'] = _is_lazy_array(data)
+            info['estimated_bytes'] = _estimate_array_bytes(data)
+            ch_names = (layer.metadata or {}).get('channel_names')
+            if ch_names:
+                info['channel_names'] = list(ch_names)
             src = (layer.metadata or {}).get('source')
             if src:
                 info['source'] = str(src)
@@ -1235,16 +1348,255 @@ class AgentBridge:
             info['count'] = len(data) if data is not None else 0
         return info
 
+    def _active_layer_revision(self, viewer=None) -> tuple[str | None, int | None]:
+        """Return ``(layer_name, revision)`` for the active/target layer of ``viewer``."""
+        from . import metadata as meta_mod
+        from . import roi as roi_mod
+
+        v = viewer if viewer is not None else self.app.windows.active
+        if v is None:
+            return None, None
+        target_ly = v.layers.selection.active
+        if target_ly is None or target_ly.name in roi_mod.PREVIEW_NAMES:
+            target_ly = roi_mod.target_image(v)
+        if target_ly is None:
+            return None, None
+        return target_ly.name, int(meta_mod.get_revision(target_ly))
+
+    def _ensure_auto_baseline(self, viewer) -> None:
+        """Capture an automatic pre-mutation baseline snapshot of ``viewer`` once per window.
+
+        Respects lazy/memory budgets so large Dask/Zarr datasets are never silently materialized.
+        """
+        if viewer is None or viewer.title in self._auto_baselines:
+            return
+        from napari.layers import Image, Labels
+
+        from . import roi as roi_mod
+
+        budget = min(max(self._checkpoint_max_bytes // 2, 16 * (2**20)), 128 * (2**20))
+        total_est = 0
+        for ly in viewer.layers:
+            if ly.name in roi_mod.PREVIEW_NAMES:
+                continue
+            if isinstance(ly, (Image, Labels)):
+                est = _estimate_array_bytes(ly.data)
+                if _is_lazy_array(ly.data) and est > budget:
+                    self._auto_baselines[viewer.title] = {
+                        'window': viewer.title,
+                        'layers': [],
+                        'partial': False,
+                        'skipped': True,
+                        'reason': f'lazy layer {ly.name!r} ({_fmt_bytes(est)}) exceeds auto-baseline budget ({_fmt_bytes(budget)})',
+                    }
+                    return
+                total_est += est
+        if total_est > budget:
+            self._auto_baselines[viewer.title] = {
+                'window': viewer.title,
+                'layers': [],
+                'partial': False,
+                'skipped': True,
+                'reason': f'window layers ({_fmt_bytes(total_est)}) exceed auto-baseline budget ({_fmt_bytes(budget)})',
+            }
+            return
+        try:
+            saved_layers, ram_bytes, disk_bytes = self._snapshot_viewer_layers(
+                viewer,
+                allow_disk_spill=True,
+                ram_budget_remaining=budget,
+            )
+            self._auto_baselines[viewer.title] = {
+                'window': viewer.title,
+                'layers': saved_layers,
+                'partial': False,
+                'skipped': False,
+                'ram_bytes': ram_bytes,
+                'disk_bytes': disk_bytes,
+            }
+        except Exception as exc:
+            self._auto_baselines[viewer.title] = {
+                'window': viewer.title,
+                'layers': [],
+                'partial': False,
+                'skipped': True,
+                'reason': str(exc),
+            }
+
+    def _capture_session_rollback(self, viewer) -> dict[str, Any] | None:
+        """Capture a lightweight rollback snapshot of ``viewer``, ROIs, Results, and recorder."""
+        if viewer is None:
+            return None
+        from napari.layers import Image, Labels
+
+        from . import roi as roi_mod
+
+        budget = min(max(self._checkpoint_max_bytes // 2, 16 * (2**20)), 128 * (2**20))
+        for ly in viewer.layers:
+            if ly.name not in roi_mod.PREVIEW_NAMES and isinstance(ly, (Image, Labels)):
+                if _is_lazy_array(ly.data) and _estimate_array_bytes(ly.data) > budget:
+                    return None
+        try:
+            saved_layers, _, _ = self._snapshot_viewer_layers(
+                viewer, allow_disk_spill=True, ram_budget_remaining=budget
+            )
+        except Exception:
+            return None
+        rec = getattr(self.app, 'recorder_window', None)
+        return {
+            'viewer': viewer,
+            'layers': saved_layers,
+            'rois': copy.deepcopy(list(self.app.roi_manager.rois)) if self.app.roi_manager is not None else [],
+            'results_rows': copy.deepcopy(list(self.app.results.rows)),
+            'results_units': dict(self.app.results.column_units),
+            'recorder_code': rec.code() if rec is not None else None,
+        }
+
+    def _restore_session_rollback(self, snap: dict[str, Any] | None) -> bool:
+        """Restore a rollback snapshot captured by ``_capture_session_rollback``."""
+        if snap is None:
+            return False
+        from qtpy.QtWidgets import QApplication
+
+        try:
+            v = snap['viewer']
+            if v in self.app.windows.viewers:
+                self._restore_viewer_layers(v, snap['layers'], partial=False)
+                self.app.reapply_tool(v)
+            if self.app.roi_manager is not None:
+                self.app.roi_manager.clear()
+                if snap['rois']:
+                    self.app.roi_manager.add(copy.deepcopy(snap['rois']))
+            self.app.results.clear()
+            if snap['results_rows']:
+                self.app.results.add_rows(copy.deepcopy(snap['results_rows']))
+            if snap['results_units']:
+                self.app.results.set_units(dict(snap['results_units']), replace=True)
+            rec = getattr(self.app, 'recorder_window', None)
+            if rec is not None and snap.get('recorder_code') is not None:
+                rec.set_code(snap['recorder_code'])
+            QApplication.processEvents()
+            return True
+        finally:
+            self._cleanup_checkpoint_entry({'layers': snap.get('layers', [])})
+
+    def _live_focus_summary(self, active) -> dict[str, Any]:
+        """Summarize live human/agent attention: active canvas ROI/Points selection and attributed recent events."""
+        from napari.layers import Labels, Points, Shapes
+
+        from . import roi as roi_mod
+
+        shapes_out: list[dict[str, Any]] = []
+        points_out: list[dict[str, Any]] = []
+        selected_label: int | None = None
+        if active is not None:
+            sel_ly = active.layers.selection.active
+            if isinstance(sel_ly, Labels) and sel_ly.name not in roi_mod.PREVIEW_NAMES:
+                try:
+                    selected_label = int(sel_ly.selected_label)
+                except Exception:
+                    selected_label = None
+            for ly in active.layers:
+                if ly.name in roi_mod.PREVIEW_NAMES:
+                    continue
+                if isinstance(ly, Shapes) and getattr(ly, 'nshapes', len(ly.data)) > 0:
+                    sel_set = set(getattr(ly, 'selected_data', ()) or ())
+                    n = int(getattr(ly, 'nshapes', len(ly.data)))
+                    for i in range(min(n, 20)):
+                        verts = np.asarray(ly.data[i], dtype=float)
+                        if verts.ndim == 2 and verts.shape[0] > 0 and verts.shape[1] >= 2:
+                            ys, xs = verts[:, -2], verts[:, -1]
+                            shapes_out.append({
+                                'layer': ly.name,
+                                'index': i,
+                                'shape_type': str(ly.shape_type[i]),
+                                'bbox_yx': [int(np.floor(ys.min())), int(np.floor(xs.min())), int(np.ceil(ys.max())), int(np.ceil(xs.max()))],
+                                'centroid_yx': [round(float(ys.mean()), 1), round(float(xs.mean()), 1)],
+                                'selected': i in sel_set,
+                            })
+                elif isinstance(ly, Points) and len(ly.data) > 0:
+                    pts = np.asarray(ly.data, dtype=float)
+                    recent = [
+                        [round(float(p[-2]), 1), round(float(p[-1]), 1)]
+                        for p in pts[-20:]
+                        if p.size >= 2
+                    ]
+                    points_out.append({
+                        'layer': ly.name,
+                        'count': int(len(pts)),
+                        'recent_coords_yx': recent,
+                    })
+
+        def _compact_event_detail(ev: dict[str, Any]) -> str:
+            extra_sum = (ev.get('extra') or {}).get('summary')
+            if extra_sum:
+                return str(extra_sum)[:120]
+            p = ev.get('params') or {}
+            if isinstance(p, dict):
+                win = p.get('window')
+                if ev.get('action') == 'submit_selection':
+                    n_s = len(p.get('shapes') or [])
+                    n_p = len(p.get('points') or [])
+                    return f'{win or ""}: {n_s} shape(s), {n_p} point layer(s)'.strip(': ')
+                if ev.get('action') == 'roi_drawn':
+                    return f"{win or ''} {p.get('shape_type', 'roi')} bbox={p.get('bbox_yx')}".strip()
+                if ev.get('action') == 'points_placed':
+                    return f"{win or ''} {p.get('count', 0)} pt(s) last={p.get('last_point_yx')}".strip()
+                if win:
+                    return str(win)
+            return ''
+
+        recent_events: list[dict[str, Any]] = []
+        last_human_event: dict[str, Any] | None = None
+        last_submitted_selection: dict[str, Any] | None = None
+        for ev in self._ledger.events[-20:]:
+            actor = str(ev.get('actor', ''))
+            source = str(ev.get('source', ''))
+            role = 'human' if (actor == 'human' or source in ('gui', 'human_feedback')) else 'agent'
+            compact_item = {
+                'seq': ev.get('seq'),
+                'timestamp': ev.get('timestamp'),
+                'actor_role': role,
+                'action': ev.get('action'),
+                'detail': _compact_event_detail(ev),
+            }
+            if role == 'human':
+                last_human_event = compact_item
+                if ev.get('action') == 'submit_selection':
+                    last_submitted_selection = {
+                        'seq': ev.get('seq'),
+                        'timestamp': ev.get('timestamp'),
+                        'actor_role': role,
+                        'action': ev.get('action'),
+                        'params': ev.get('params'),
+                    }
+            recent_events.append(compact_item)
+
+        return {
+            'active_window': active.title if active is not None else None,
+            'canvas_selection': {
+                'shapes': shapes_out,
+                'points': points_out,
+                'selected_label': selected_label,
+            },
+            'last_submitted_selection': last_submitted_selection,
+            'last_human_event': last_human_event,
+            'recent_events': recent_events[-6:],
+        }
+
     def _handle_state(
         self,
         include_commands: bool = False,
         include_stats: bool = True,
+        window: str | int | None = None,
     ) -> dict[str, Any]:
         from . import roi as roi_mod
+        from .macros import MacroAPI
 
         active = self.app.windows.active
+        viewers = [MacroAPI(self.app).viewer(window)] if window is not None else list(self.app.windows.viewers)
         windows = []
-        for viewer in self.app.windows.viewers:
+        for viewer in viewers:
             layers = [
                 self._layer_info(ly, viewer=viewer, include_stats=include_stats)
                 for ly in viewer.layers
@@ -1282,20 +1634,27 @@ class AgentBridge:
 
         res = self.app.results
         rec = self.app.recorder_window
+        active_layer, active_revision = self._active_layer_revision(active)
         state: dict[str, Any] = {
             'active_window': active.title if active is not None else None,
+            'active_layer': active_layer,
+            'active_revision': active_revision,
+            'live_focus': self._live_focus_summary(active),
             'permission_mode': self._permission_mode,
             'allow_exec': self.allow_exec,
             'paused': self.paused,
             'windows': windows,
             'rois': rois,
             'checkpoints': sorted(self._checkpoints.keys()),
+            'auto_baselines': sorted(
+                k for k, v in self._auto_baselines.items() if not v.get('skipped')
+            ),
             'checkpoint_budget': self.checkpoint_usage(),
             'results': {
                 'columns': list(res.columns),
                 'units': dict(res.column_units),
                 'row_count': len(res.rows),
-                'recent_rows': list(res.rows[-20:]),
+                'recent_rows': list(res.rows[-5:]),
             },
             'recorder': {
                 'open': rec is not None and rec.isVisible(),
@@ -1303,6 +1662,15 @@ class AgentBridge:
                 'lines': len(rec.code().splitlines()) if rec is not None else 0,
             },
             'reproducibility': self._reproducibility_status(),
+            'autonomy': self._autonomy.to_dict(),
+            'pending_feedback_count': sum(
+                1 for r in self._feedback_store.list_requests() if r.status in ('pending', 'in_progress')
+            ),
+            'working_memory': {
+                'active_entries': self._memory.compact_summary()['active_entries'],
+                'human_confirmed_count': self._memory.compact_summary()['human_confirmed_count'],
+                'agent_inferred_count': self._memory.compact_summary()['agent_inferred_count'],
+            },
         }
         if include_commands:
             state['commands'] = sorted(self.app._actions.keys())
@@ -1320,15 +1688,146 @@ class AgentBridge:
         roi_index: int | None = None,
         montage_slices: int = 6,
         layers: list[str] | None = None,
+        strategy: str = 'uniform',
+        n_samples: int = 6,
+        tile_size: int = 128,
+        seed: int = 42,
+        max_pixels: int = 1_048_576,
+        max_memory_mb: float | None = None,
+        max_duration_s: float = 10.0,
+        compare_layers: list[str] | None = None,
+        tile_id: str | None = None,
     ) -> dict[str, Any]:
+        from napari.layers import Labels
+
+        from . import axes as axes_mod
+        from . import metadata as meta_mod
         from . import roi as roi_mod
+        from . import sampling as sampling_mod
         from .macros import MacroAPI
 
+        eff_max_size = self._autonomy.check_snapshot_size(int(max_size or 1024))
         api = MacroAPI(self.app)
+
+        # Follow-up high-resolution crop by tile_id from a previous sampled contact sheet
+        if tile_id is not None:
+            tile = self._tile_registry.get(str(tile_id))
+            viewer = api.viewer(window if window is not None else tile.window_title)
+            img = roi_mod.target_image(viewer)
+            if tile.layer_name:
+                for ly in viewer.layers:
+                    if ly.name == tile.layer_name:
+                        img = ly
+                        break
+            if img is None:
+                raise KeyError(f'No image layer available for tile_id={tile_id!r}')
+            raw_crop = sampling_mod._read_crop_lazy_safe(
+                img.data,
+                tuple(tile.slice_index),
+                tuple(tile.bbox),  # type: ignore[arg-type]
+                is_rgb=bool(getattr(img, 'rgb', False)),
+            )
+            lbl_ly = next(
+                (ly for ly in reversed(list(viewer.layers)) if isinstance(ly, Labels) and ly.visible and ly.name not in roi_mod.PREVIEW_NAMES),
+                None,
+            )
+            lbl_crop = (
+                sampling_mod._read_crop_lazy_safe(lbl_ly.data, tuple(tile.slice_index), tuple(tile.bbox))  # type: ignore[arg-type]
+                if lbl_ly is not None
+                else None
+            )
+            clim = tuple(float(x) for x in img.contrast_limits) if hasattr(img, 'contrast_limits') else None
+            arr = sampling_mod._to_rgb_tile(raw_crop, clim=clim, labels_crop=lbl_crop)
+            png_bytes, width, height = _encode_png(arr, max_size=eff_max_size)
+            out_path = None
+            if save_path:
+                p = Path(save_path).expanduser().resolve()
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(png_bytes)
+                out_path = str(p)
+            return {
+                'window': viewer.title,
+                'mode': 'tile_crop',
+                'tile': tile.to_dict(),
+                'width': width,
+                'height': height,
+                'mime_type': 'image/png',
+                'base64': base64.b64encode(png_bytes).decode('ascii'),
+                'path': out_path,
+            }
+
         viewer = api.viewer(window)
         mode_str = str(mode or 'canvas').lower()
+        if mode_str == 'sample':
+            img = roi_mod.target_image(viewer)
+            if img is None:
+                raise RuntimeError(f'No image layer open in window {viewer.title!r}')
+            lbl_data = None
+            cmp_data = None
+            if compare_layers and len(compare_layers) >= 2:
+                for ly in viewer.layers:
+                    if ly.name == compare_layers[0]:
+                        lbl_data = ly.data
+                    elif ly.name == compare_layers[1]:
+                        cmp_data = ly.data
+            else:
+                lbl_ly = next(
+                    (ly for ly in reversed(list(viewer.layers)) if isinstance(ly, Labels) and ly.visible and ly.name not in roi_mod.PREVIEW_NAMES),
+                    None,
+                )
+                if lbl_ly is not None:
+                    lbl_data = lbl_ly.data
+            ident = meta_mod.ensure_identity(img)
+            mem_cap = float(max_memory_mb) if max_memory_mb is not None else float(self._autonomy.budgets.max_ram_mb)
+            sampled = sampling_mod.sample_dataset(
+                img.data,
+                strategy=strategy,
+                n_samples=n_samples,
+                tile_size=tile_size,
+                seed=seed,
+                axes=axes_mod.get(img),
+                current_step=tuple(int(s) for s in viewer.dims.current_step),
+                is_rgb=bool(getattr(img, 'rgb', False)),
+                contrast_limits=tuple(float(x) for x in img.contrast_limits),
+                labels_data=lbl_data,
+                compare_labels_data=cmp_data,
+                window_title=viewer.title,
+                layer_name=img.name,
+                layer_id=ident['layer_id'],
+                layer_revision=int(ident['revision']),
+                max_pixels=int(max_pixels),
+                max_memory_mb=mem_cap,
+                max_duration_s=min(float(max_duration_s), float(self._autonomy.budgets.max_runtime_s)),
+            )
+            self._tile_registry.register(sampled['tiles'])
+            png_bytes, width, height = _encode_png(sampled['image_rgb'], max_size=eff_max_size)
+            out_path = None
+            if save_path:
+                p = Path(save_path).expanduser().resolve()
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(png_bytes)
+                out_path = str(p)
+            return {
+                'window': viewer.title,
+                'mode': 'sample',
+                'strategy': sampled['strategy'],
+                'selection_bias': sampled['selection_bias'],
+                'unbiased': sampled['unbiased'],
+                'seed': sampled['seed'],
+                'lazy_input': sampled['lazy_input'],
+                'materialized_full_dataset': sampled['materialized_full_dataset'],
+                'n_tiles': sampled['n_tiles'],
+                'tiles': [t.to_dict() for t in sampled['tiles']],
+                'duration_ms': sampled['duration_ms'],
+                'width': width,
+                'height': height,
+                'mime_type': 'image/png',
+                'base64': base64.b64encode(png_bytes).decode('ascii'),
+                'path': out_path,
+            }
+
         if mode_str not in ('canvas', 'contours', 'side_by_side', 'montage'):
-            raise ValueError(f'unknown snapshot mode {mode!r}; expected canvas, contours, side_by_side, or montage')
+            raise ValueError(f'unknown snapshot mode {mode!r}; expected canvas, contours, side_by_side, montage, or sample')
 
         # Optionally isolate requested layers for this snapshot only
         saved_vis: list[tuple[Any, bool]] = []
@@ -1374,7 +1873,7 @@ class AgentBridge:
         if crop_box is not None and mode_str != 'montage':
             arr = _crop_rgb(arr, crop_box)
 
-        png_bytes, width, height = _encode_png(arr, max_size=int(max_size or 0))
+        png_bytes, width, height = _encode_png(arr, max_size=eff_max_size)
         out_path = None
         if save_path:
             p = Path(save_path).expanduser().resolve()
@@ -1415,7 +1914,7 @@ class AgentBridge:
         api = MacroAPI(self.app)
         viewer = api.viewer(window)
         if window is not None:
-            self.app.windows.active = viewer
+            self.app.windows.set_active(viewer)
 
         if ndisplay is not None:
             if int(ndisplay) not in (2, 3):
@@ -1490,27 +1989,328 @@ class AgentBridge:
             'layer': self._layer_info(target_ly, viewer=viewer, include_stats=False) if target_ly is not None else None,
         }
 
+    def _prepare_target_window_and_revision(
+        self,
+        window: str | int | None = None,
+        expected_revision: int | None = None,
+    ) -> None:
+        """Select explicit target window (preventing wrong-window edits) and verify expected layer revision."""
+        from . import errors as err_mod
+        from . import metadata as meta_mod
+        from . import roi as roi_mod
+        from .macros import MacroAPI
+
+        if window is not None:
+            viewer = MacroAPI(self.app).viewer(window)
+            self.app.windows.set_active(viewer)
+        if expected_revision is not None:
+            active = self.app.windows.active
+            if active is None:
+                raise err_mod.TikiAgentError(
+                    err_mod.WINDOW_NOT_FOUND,
+                    'No active image window open to verify expected_revision.',
+                )
+            target_ly = active.layers.selection.active
+            if target_ly is None or target_ly.name in roi_mod.PREVIEW_NAMES:
+                target_ly = roi_mod.target_image(active)
+            if target_ly is None:
+                raise err_mod.TikiAgentError(
+                    err_mod.LAYER_NOT_FOUND,
+                    f'No active layer in window {active.title!r} to verify expected_revision.',
+                )
+            cur_rev = meta_mod.get_revision(target_ly)
+            if cur_rev != int(expected_revision):
+                raise err_mod.TikiAgentError(
+                    err_mod.STALE_REVISION,
+                    f'Layer {target_ly.name!r} revision changed ({expected_revision} -> {cur_rev}); aborting stale edit.',
+                    expected=int(expected_revision),
+                    actual=cur_rev,
+                    current_state={'window': active.title, 'layer': target_ly.name, 'revision': cur_rev},
+                    corrective_actions=[
+                        'Call tiki_state() to inspect the updated layer state and revision before retrying.',
+                    ],
+                )
+
     def _handle_action(
         self,
-        method: str,
+        method: str | None = None,
         params: dict[str, Any] | None = None,
         record: bool = True,
         comment: str | None = None,
+        approved_request_id: str | None = None,
+        window: str | int | None = None,
+        expected_revision: int | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        rollback_on_error: bool = True,
+        keep_intermediates: bool = True,
+        output_name: str | None = None,
+        replace_output: bool = False,
     ) -> dict[str, Any]:
-        """Tier-2 safe TIKI API call: invoke a whitelisted MacroAPI method without arbitrary Python."""
+        """Tier-2 safe TIKI API call: invoke one or a multi-step pipeline of whitelisted MacroAPI methods.
+
+        When ``steps`` is provided, executes all steps sequentially in a single round-trip with
+        upfront validation and automatic atomic rollback on failure (``rollback_on_error=True``).
+        """
         from qtpy.QtWidgets import QApplication
 
+        from . import errors as err_mod
         from .macros import MacroAPI
 
+        # Multi-step atomic pipeline mode
+        if steps is not None:
+            if not isinstance(steps, list) or len(steps) == 0:
+                raise err_mod.TikiAgentValueError(
+                    err_mod.INVALID_PARAMETER,
+                    'steps must be a non-empty list of {"method": ..., "params": {...}} objects.',
+                    expected='list[dict]',
+                    actual=type(steps).__name__,
+                )
+            normalized: list[tuple[str, dict[str, Any], str | int | None, str | None, str]] = []
+            for idx, spec in enumerate(steps):
+                if not isinstance(spec, dict) or not spec.get('method'):
+                    raise err_mod.TikiAgentValueError(
+                        err_mod.INVALID_PARAMETER,
+                        f'steps[{idx}] must be a dict with a "method" key.',
+                        expected={'method': '<SAFE_API_METHODS>', 'params': {}},
+                        actual=spec,
+                    )
+                m = str(spec['method']).strip()
+                if m not in SAFE_API_METHODS:
+                    raise err_mod.TikiAgentValueError(
+                        err_mod.INVALID_PARAMETER,
+                        f'steps[{idx}].method {m!r} is not in SAFE_API_METHODS',
+                        expected=list(SAFE_API_METHODS),
+                        actual=m,
+                        corrective_actions=[f'Choose one of: {", ".join(SAFE_API_METHODS)}'],
+                    )
+                kw = dict(spec.get('params') or {})
+                args_repr = ', '.join(f'{k}={v!r}' for k, v in kw.items())
+                normalized.append((m, kw, spec.get('window', window), spec.get('comment'), f'tiki.{m}({args_repr})'))
+
+            summary_desc = '; '.join(item[4] for item in normalized)
+            self._require_permission('api', summary_desc)
+            if any(
+                item[0]
+                not in (
+                    'measure',
+                    'measure_rows',
+                    'activate',
+                    'summarize_annotation_intensities',
+                    'select_uncertain_objects',
+                    'highlight_objects',
+                )
+                for item in normalized
+            ):
+                self._enforce_autonomy_gate(
+                    'consequential_action',
+                    summary_desc,
+                    approved_request_id=approved_request_id,
+                )
+            self._prepare_target_window_and_revision(window=window, expected_revision=expected_revision)
+            self._ensure_auto_baseline(self.app.windows.active)
+
+            rollback_snap = (
+                self._capture_session_rollback(self.app.windows.active) if rollback_on_error else None
+            )
+            before = self._capture_state_marker()
+            api = MacroAPI(self.app)
+            rec_win = getattr(self.app, 'recorder_window', None)
+            was_paused = getattr(rec_win, 'paused', False) if rec_win is not None else False
+            if rec_win is not None:
+                rec_win.paused = True
+            completed_calls: list[str] = []
+            step_results: list[Any] = []
+            created_layers: list[tuple[Any, Any]] = []
+            try:
+                for idx, (m, kw, step_win, _step_comment, call_line) in enumerate(normalized):
+                    if step_win is not None:
+                        v = api.viewer(step_win)
+                        self.app.windows.set_active(v)
+                        self._ensure_auto_baseline(v)
+                    cur_v = self.app.windows.active
+                    pre_ids = {id(ly) for ly in cur_v.layers} if cur_v is not None else set()
+                    fn = getattr(api, m)
+                    try:
+                        ret = fn(**kw)
+                    except TypeError as exc:
+                        sig = inspect.signature(fn)
+                        valid_params = [p for p in sig.parameters if p != 'self']
+                        rolled_back = self._restore_session_rollback(rollback_snap) if rollback_on_error else False
+                        rollback_snap = None
+                        raise err_mod.TikiAgentError(
+                            err_mod.INVALID_PARAMETER,
+                            f'Pipeline step {idx} (tiki.{m}) invalid arguments: {exc}',
+                            expected={'signature': f'tiki.{m}{sig}', 'valid_params': valid_params},
+                            actual=list(kw.keys()),
+                            current_state={
+                                'failed_step_index': idx,
+                                'failed_method': m,
+                                'completed_steps': completed_calls,
+                                'rolled_back': rolled_back,
+                            },
+                            corrective_actions=[f'Fix step {idx} params to match tiki.{m}{sig} and retry.'],
+                            cause=exc,
+                        ) from exc
+                    except Exception as exc:
+                        rolled_back = self._restore_session_rollback(rollback_snap) if rollback_on_error else False
+                        rollback_snap = None
+                        if isinstance(exc, err_mod.TikiAgentError):
+                            exc.structured.current_state.update({
+                                'failed_step_index': idx,
+                                'failed_method': m,
+                                'completed_steps': completed_calls,
+                                'rolled_back': rolled_back,
+                            })
+                            raise
+                        raise err_mod.TikiAgentError(
+                            err_mod.classify_exception(exc).code,
+                            f'Pipeline step {idx} (tiki.{m}) failed: {exc}',
+                            current_state={
+                                'failed_step_index': idx,
+                                'failed_method': m,
+                                'completed_steps': completed_calls,
+                                'rolled_back': rolled_back,
+                            },
+                            corrective_actions=['Inspect the failed step parameters and current window state before retrying.'],
+                            cause=exc,
+                        ) from exc
+                    if cur_v is not None:
+                        for ly in cur_v.layers:
+                            if id(ly) not in pre_ids:
+                                created_layers.append((cur_v, ly))
+                    completed_calls.append(call_line)
+                    ret_summary = getattr(ret, 'name', None) or getattr(ret, 'title', None)
+                    if ret_summary is None and isinstance(ret, (int, float, bool, str, list, dict)):
+                        ret_summary = ret
+                    step_results.append(_json_safe(ret_summary))
+
+                # Optional workspace hygiene: drop intermediate layers and/or rename/replace final output
+                final_layer_name = None
+                if created_layers:
+                    final_v, final_ly = created_layers[-1]
+                    if not keep_intermediates and len(created_layers) > 1:
+                        for v_i, ly_i in created_layers[:-1]:
+                            if ly_i is not final_ly and ly_i in v_i.layers:
+                                v_i.layers.remove(ly_i)
+                    if output_name and final_ly in final_v.layers:
+                        want_name = str(output_name).strip()
+                        if replace_output and want_name in final_v.layers and final_v.layers[want_name] is not final_ly:
+                            existing_ly = final_v.layers[want_name]
+                            if type(existing_ly) is type(final_ly):
+                                existing_ly.data = np.array(final_ly.data, copy=True)
+                                existing_ly.metadata = copy.deepcopy(dict(final_ly.metadata or {}))
+                                final_v.layers.remove(final_ly)
+                                final_ly = existing_ly
+                            else:
+                                final_v.layers.remove(existing_ly)
+                                final_ly.name = want_name
+                        else:
+                            final_ly.name = want_name
+                    final_layer_name = final_ly.name
+                    if step_results:
+                        step_results[-1] = final_layer_name
+            finally:
+                if rec_win is not None:
+                    rec_win.paused = was_paused
+                if rollback_snap is not None:
+                    self._cleanup_checkpoint_entry({'layers': rollback_snap.get('layers', [])})
+
+            QApplication.processEvents()
+            after = self._capture_state_marker()
+            diff = self._diff_state_markers(before, after)
+
+            recorded = False
+            if record:
+                rec = self.app.show_macro_recorder()
+                if not rec.paused:
+                    block_lines: list[str] = []
+                    distinct_step_wins = {item[2] for item in normalized if item[2] is not None}
+                    last_win = None
+                    for _m, _kw, step_win, step_comment, call_line in normalized:
+                        if step_comment:
+                            block_lines.append(f'# {step_comment}')
+                        if len(distinct_step_wins) > 1 and step_win is not None and step_win != last_win:
+                            block_lines.append(f'tiki.activate({step_win!r})')
+                            last_win = step_win
+                        block_lines.append(call_line)
+                    rec.record_block('\n'.join(block_lines), comment=comment)
+                    recorded = True
+            if not recorded and _diff_has_changes(diff):
+                after_hashes = after.get('layer_hashes') or {}
+                self._unrecorded_mutations.append({
+                    'timestamp': time.strftime('%H:%M:%S'),
+                    'kind': 'action',
+                    'call': summary_desc[:120],
+                    'reason': 'record=False' if not record else 'recorder_paused',
+                    'layers_added': list(diff.get('layers_added') or []),
+                    'layers_modified': list(diff.get('layers_modified') or []),
+                    'added_hashes': {n: after_hashes[n] for n in diff.get('layers_added') or [] if n in after_hashes},
+                    'rois_delta': int(diff.get('rois_delta') or 0),
+                    'results_rows_delta': int(diff.get('results_rows_delta') or 0),
+                })
+
+            active = self.app.windows.active
+            active_layer, active_revision = self._active_layer_revision(active)
+            return {
+                'ok': True,
+                'method': 'pipeline',
+                'steps_executed': len(completed_calls),
+                'calls': completed_calls,
+                'results': step_results,
+                'recorded': recorded,
+                'diff': diff,
+                'active_window': active.title if active is not None else None,
+                'active_layer': active_layer,
+                'active_revision': active_revision,
+                'layers': after['layers'],
+                'reproducibility': self._reproducibility_status(),
+            }
+
+        # Single-method mode
+        if not method:
+            raise err_mod.TikiAgentValueError(
+                err_mod.INVALID_PARAMETER,
+                'Either method or steps is required for tiki_action.',
+                expected=list(SAFE_API_METHODS),
+                actual=None,
+            )
         method_name = str(method).strip()
         if method_name not in SAFE_API_METHODS:
-            raise ValueError(
-                f'method {method_name!r} is not in SAFE_API_METHODS; allowed: {list(SAFE_API_METHODS)}'
+            raise err_mod.TikiAgentValueError(
+                err_mod.INVALID_PARAMETER,
+                f'method {method_name!r} is not in SAFE_API_METHODS',
+                expected=list(SAFE_API_METHODS),
+                actual=method_name,
+                corrective_actions=[f'Choose one of: {", ".join(SAFE_API_METHODS)}'],
             )
         kwargs = dict(params or {})
         args_repr = ', '.join(f'{k}={v!r}' for k, v in kwargs.items())
         call_line = f'tiki.{method_name}({args_repr})'
         self._require_permission('api', call_line)
+        if method_name not in (
+            'measure',
+            'measure_rows',
+            'activate',
+            'summarize_annotation_intensities',
+            'select_uncertain_objects',
+            'highlight_objects',
+        ):
+            self._enforce_autonomy_gate(
+                'consequential_action',
+                call_line,
+                approved_request_id=approved_request_id,
+            )
+        prev_active = self.app.windows.active
+        self._prepare_target_window_and_revision(window=window, expected_revision=expected_revision)
+        if method_name not in (
+            'activate',
+            'open',
+            'summarize_annotation_intensities',
+            'select_uncertain_objects',
+            'highlight_objects',
+            'export_annotations',
+        ):
+            self._ensure_auto_baseline(self.app.windows.active)
 
         before = self._capture_state_marker()
         api = MacroAPI(self.app)
@@ -1520,7 +2320,19 @@ class AgentBridge:
         if rec_win is not None:
             rec_win.paused = True
         try:
-            ret = fn(**kwargs)
+            try:
+                ret = fn(**kwargs)
+            except TypeError as exc:
+                sig = inspect.signature(fn)
+                valid_params = [p for p in sig.parameters if p != 'self']
+                raise err_mod.TikiAgentError(
+                    err_mod.INVALID_PARAMETER,
+                    f'Invalid arguments for tiki.{method_name}: {exc}',
+                    expected={'signature': f'tiki.{method_name}{sig}', 'valid_params': valid_params},
+                    actual=list(kwargs.keys()),
+                    corrective_actions=[f'Retry tiki_action(method={method_name!r}, params=...) matching signature tiki.{method_name}{sig}.'],
+                    cause=exc,
+                ) from exc
         finally:
             if rec_win is not None:
                 rec_win.paused = was_paused
@@ -1532,10 +2344,28 @@ class AgentBridge:
         if record:
             rec = self.app.show_macro_recorder()
             if not rec.paused:
-                rec.record_block(call_line, comment=comment)
+                switched_window = (
+                    window is not None
+                    and prev_active is not None
+                    and len(self.app.windows.viewers) > 1
+                    and self.app.windows.active is not prev_active
+                    and method_name != 'activate'
+                )
+                rec_block = f'tiki.activate({self.app.windows.active.title!r})\n{call_line}' if switched_window else call_line
+                rec.record_block(rec_block, comment=comment)
                 recorded = True
         if not recorded and (
-            _diff_has_changes(diff) or method_name not in ('measure', 'measure_rows')
+            _diff_has_changes(diff)
+            or method_name
+            not in (
+                'measure',
+                'measure_rows',
+                'activate',
+                'summarize_annotation_intensities',
+                'select_uncertain_objects',
+                'highlight_objects',
+                'export_annotations',
+            )
         ):
             after_hashes = after.get('layer_hashes') or {}
             self._unrecorded_mutations.append({
@@ -1551,6 +2381,7 @@ class AgentBridge:
             })
 
         active = self.app.windows.active
+        active_layer, active_revision = self._active_layer_revision(active)
         ret_summary = getattr(ret, 'name', None) or getattr(ret, 'title', None)
         if ret_summary is None and isinstance(ret, (int, float, bool, str, list, dict)):
             ret_summary = ret
@@ -1562,6 +2393,8 @@ class AgentBridge:
             'recorded': recorded,
             'diff': diff,
             'active_window': active.title if active is not None else None,
+            'active_layer': active_layer,
+            'active_revision': active_revision,
             'layers': after['layers'],
             'reproducibility': self._reproducibility_status(),
         }
@@ -1572,6 +2405,10 @@ class AgentBridge:
         record: bool = True,
         comment: str | None = None,
         reset_namespace: bool = False,
+        approved_request_id: str | None = None,
+        window: str | int | None = None,
+        expected_revision: int | None = None,
+        rollback_on_error: bool = False,
     ) -> dict[str, Any]:
         from qtpy.QtWidgets import QApplication
 
@@ -1580,9 +2417,15 @@ class AgentBridge:
         if not isinstance(code, str) or not code.strip():
             raise ValueError('code must be a non-empty Python string')
         self._require_permission('exec', code)
+        self._enforce_autonomy_gate('exec_code', 'tiki_exec', approved_request_id=approved_request_id)
+        self._prepare_target_window_and_revision(window=window, expected_revision=expected_revision)
+        self._ensure_auto_baseline(self.app.windows.active)
         if reset_namespace:
             self._namespace.clear()
 
+        rollback_snap = (
+            self._capture_session_rollback(self.app.windows.active) if rollback_on_error else None
+        )
         before = self._capture_state_marker()
         ok, output, ns = macros.run_code(
             self.app,
@@ -1592,6 +2435,14 @@ class AgentBridge:
             pause_recorder=True,
         )
         self._namespace = ns
+
+        rolled_back = False
+        if not ok and rollback_on_error and rollback_snap is not None:
+            rolled_back = self._restore_session_rollback(rollback_snap)
+            rollback_snap = None
+        elif rollback_snap is not None:
+            self._cleanup_checkpoint_entry({'layers': rollback_snap.get('layers', [])})
+            rollback_snap = None
 
         recorded = False
         if ok and record:
@@ -1604,6 +2455,7 @@ class AgentBridge:
         after = self._capture_state_marker()
         diff = self._diff_state_markers(before, after)
         active = self.app.windows.active
+        active_layer, active_revision = self._active_layer_revision(active)
         if diff.get('layers_modified'):
             from . import metadata as meta_mod
 
@@ -1635,16 +2487,30 @@ class AgentBridge:
                 'rois_delta': int(diff.get('rois_delta') or 0),
                 'results_rows_delta': int(diff.get('results_rows_delta') or 0),
             })
-        return {
+        out_exec: dict[str, Any] = {
             'ok': ok,
             'output': output,
             'recorded': recorded,
+            'rolled_back': rolled_back,
             'diff': diff,
             'active_window': active.title if active is not None else None,
+            'active_layer': active_layer,
+            'active_revision': active_revision,
             'windows': [v.title for v in self.app.windows.viewers],
             'layers': after['layers'],
             'reproducibility': self._reproducibility_status(),
         }
+        if ok and recorded:
+            from . import reproducibility as repro_mod
+
+            unbound = repro_mod.find_unbound_names(self._current_macro_text())
+            if unbound:
+                out_exec['unbound_names'] = unbound
+                out_exec['reproducibility_warning'] = (
+                    f'Recorded macro references unrecorded session variable(s) {unbound}; '
+                    'fresh replay will fail with NameError unless those definitions are included in the macro.'
+                )
+        return out_exec
 
     def _ensure_checkpoint_dir(self) -> Path:
         if self._checkpoint_dir is None:
@@ -1744,15 +2610,38 @@ class AgentBridge:
     ) -> None:
         from . import roi as roi_mod
 
-        if partial:
-            replace_names = {entry['name'] for entry in entries}
-            for ly in list(viewer.layers):
-                if ly.name in replace_names and ly.name not in roi_mod.PREVIEW_NAMES:
+        entries_by_name = {entry['name']: entry for entry in entries}
+
+        # Remove only layers that are absent from the snapshot or whose immutable kind/rgb changed.
+        # Updating matching layers in place avoids VisPy cross-context GLIR shader thrashing when
+        # multiple napari viewer windows are open simultaneously.
+        for ly in list(viewer.layers):
+            if ly.name in roi_mod.PREVIEW_NAMES:
+                continue
+            target = entries_by_name.get(ly.name)
+            if target is None:
+                if not partial:
                     viewer.layers.remove(ly)
-        else:
-            for ly in list(viewer.layers):
-                if ly.name not in roi_mod.PREVIEW_NAMES:
+                continue
+            if type(ly).__name__ != target['type']:
+                viewer.layers.remove(ly)
+                continue
+            if target['type'] == 'Image' and bool(getattr(ly, 'rgb', False)) != bool(target.get('rgb', False)):
+                viewer.layers.remove(ly)
+                continue
+            if target['type'] == 'Shapes':
+                # Recreate Shapes only if data or shape types actually changed
+                same_types = list(getattr(ly, 'shape_type', [])) == list(target.get('shape_type', []))
+                same_len = len(ly.data) == len(target['data'])
+                same_data = same_types and same_len and all(
+                    np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(ly.data, target['data'])
+                )
+                if not same_data:
                     viewer.layers.remove(ly)
+
+        existing_by_name = {
+            ly.name: ly for ly in viewer.layers if ly.name not in roi_mod.PREVIEW_NAMES
+        }
 
         for entry in entries:
             kind = entry['type']
@@ -1768,6 +2657,57 @@ class AgentBridge:
                 common['blending'] = entry['blending']
             if entry.get('units') is not None:
                 common['units'] = entry['units']
+
+            existing = existing_by_name.get(entry['name'])
+            if existing is not None and type(existing).__name__ == kind:
+                if kind in ('Image', 'Labels'):
+                    if entry.get('storage') == 'disk':
+                        arr = np.load(entry['disk_path'], allow_pickle=False)
+                    else:
+                        arr = np.array(entry['data'], copy=True)
+                    cur_data = existing.data
+                    unchanged = (
+                        not _is_lazy_array(cur_data)
+                        and hasattr(cur_data, 'shape')
+                        and cur_data.shape == arr.shape
+                        and cur_data.dtype == arr.dtype
+                        and cur_data.size <= 16_000_000
+                        and np.array_equal(cur_data, arr)
+                    )
+                    if not unchanged:
+                        existing.data = arr
+                    if kind == 'Image':
+                        cur_cl = tuple(float(x) for x in existing.contrast_limits)
+                        want_cl = tuple(float(x) for x in entry['contrast_limits'])
+                        if cur_cl != want_cl:
+                            existing.contrast_limits = want_cl
+                        cur_cm = getattr(existing.colormap, 'name', str(existing.colormap))
+                        if cur_cm != entry['colormap']:
+                            existing.colormap = entry['colormap']
+                elif kind == 'Points':
+                    want_pts = np.asarray(entry['data'])
+                    if not np.array_equal(np.asarray(existing.data), want_pts):
+                        existing.data = copy.deepcopy(entry['data'])
+
+                if bool(existing.visible) != bool(entry['visible']):
+                    existing.visible = bool(entry['visible'])
+                if float(existing.opacity) != float(entry['opacity']):
+                    existing.opacity = float(entry['opacity'])
+                if tuple(float(s) for s in existing.scale) != tuple(float(s) for s in entry['scale']):
+                    existing.scale = entry['scale']
+                if tuple(float(t) for t in existing.translate) != tuple(float(t) for t in entry['translate']):
+                    existing.translate = entry['translate']
+                if 'blending' in entry and str(getattr(existing, 'blending', '')) != str(entry['blending']):
+                    existing.blending = entry['blending']
+                if entry.get('units') is not None:
+                    try:
+                        if tuple(str(u) for u in (getattr(existing, 'units', None) or ())) != tuple(entry['units']):
+                            existing.units = entry['units']
+                    except Exception:
+                        pass
+                existing.metadata = copy.deepcopy(entry['metadata'])
+                continue
+
             if kind in ('Image', 'Labels'):
                 if entry.get('storage') == 'disk':
                     arr = np.load(entry['disk_path'], allow_pickle=False)
@@ -1792,6 +2732,24 @@ class AgentBridge:
                     **common,
                 )
 
+        if not partial:
+            # Restore original layer stacking order if it diverged
+            desired = [entry['name'] for entry in entries]
+            current = [ly.name for ly in viewer.layers if ly.name not in roi_mod.PREVIEW_NAMES]
+            if current != desired:
+                for target_pos, name in enumerate(desired):
+                    non_preview = [ly.name for ly in viewer.layers if ly.name not in roi_mod.PREVIEW_NAMES]
+                    if name not in non_preview:
+                        continue
+                    cur_names = [ly.name for ly in viewer.layers]
+                    src_idx = cur_names.index(name)
+                    # Map target_pos among non-preview layers to full viewer.layers index
+                    non_prev_indices = [i for i, ly in enumerate(viewer.layers) if ly.name not in roi_mod.PREVIEW_NAMES]
+                    if target_pos < len(non_prev_indices):
+                        dst_idx = non_prev_indices[target_pos]
+                        if src_idx != dst_idx:
+                            viewer.layers.move(src_idx, dst_idx)
+
     def _handle_macro(
         self,
         action: str = 'get',
@@ -1799,12 +2757,60 @@ class AgentBridge:
         path: str | None = None,
         run: bool = False,
         restore: bool = True,
+        branch_name: str | None = None,
+        checkpoint_name: str | None = None,
+        description: str = '',
+        seeds: dict[str, int] | None = None,
+        parameters: dict[str, Any] | None = None,
+        apply: bool = False,
+        run_replay: bool = False,
+        preserve_windows: bool | None = None,
+        input_dir: str | None = None,
+        output_dir: str | None = None,
+        pattern: str = '*',
+        recursive: bool = False,
+        auto_save: bool = False,
+        approved_request_id: str | None = None,
+        allow_manual_caveat: bool = False,
     ) -> dict[str, Any]:
         from qtpy.QtWidgets import QApplication
 
         from . import macros
 
         action = str(action).lower()
+        if action in (
+            'manifest',
+            'draft_methods',
+            'manual_interventions',
+            'export_python',
+            'export_bundle',
+            'distill',
+            'replay',
+            'batch_run',
+            'branches',
+            'create_branch',
+            'switch_branch',
+        ):
+            return self._handle_workflow(
+                action=action,
+                code=code,
+                path=path,
+                branch_name=branch_name,
+                checkpoint_name=checkpoint_name,
+                description=description,
+                seeds=seeds,
+                parameters=parameters,
+                apply=apply,
+                run_replay=run_replay,
+                preserve_windows=preserve_windows,
+                input_dir=input_dir,
+                output_dir=output_dir,
+                pattern=pattern,
+                recursive=recursive,
+                auto_save=auto_save,
+                approved_request_id=approved_request_id,
+                allow_manual_caveat=allow_manual_caveat,
+            )
         if action == 'get':
             rec = self.app.recorder_window
             return {
@@ -1838,10 +2844,14 @@ class AgentBridge:
                 ):
                     if node.attr not in unknown:
                         unknown.append(node.attr)
+            from . import reproducibility as repro_mod
+
+            unbound = repro_mod.find_unbound_names(text)
             res: dict[str, Any] = {
-                'valid': len(unknown) == 0,
+                'valid': len(unknown) == 0 and len(unbound) == 0,
                 'syntax_ok': True,
                 'unknown_tiki_attrs': unknown,
+                'unbound_names': unbound,
                 'lines': len(text.splitlines()),
                 'ran': False,
             }
@@ -2152,10 +3162,13 @@ class AgentBridge:
         layer_a: str | int,
         layer_b: str | int,
         window: str | int | None = None,
+        include_instance_metrics: bool = True,
+        reference_is_ground_truth: bool = False,
     ) -> dict[str, Any]:
         """Quantitatively compare two Labels layers or two Image layers in a window."""
         from napari.layers import Image, Labels
 
+        from . import explore as explore_mod
         from . import roi as roi_mod
         from .macros import MacroAPI
 
@@ -2197,7 +3210,7 @@ class AgentBridge:
             inter = int(np.count_nonzero(ma & mb))
             union = int(np.count_nonzero(ma | mb))
             fg_sum = int(np.count_nonzero(ma)) + int(np.count_nonzero(mb))
-            return {
+            out: dict[str, Any] = {
                 'kind': 'labels',
                 'layer_a': la.name,
                 'layer_b': lb.name,
@@ -2206,7 +3219,18 @@ class AgentBridge:
                 'foreground_iou': float(inter / union) if union > 0 else 1.0,
                 'foreground_dice': float(2.0 * inter / fg_sum) if fg_sum > 0 else 1.0,
                 'pixel_agreement': float(np.mean(ma == mb)),
+                'metric_kind': 'ground_truth' if reference_is_ground_truth else 'inter_layer_agreement_not_ground_truth',
             }
+            if not reference_is_ground_truth:
+                out['accuracy_note'] = (
+                    'Agreement between two segmentation layers measures inter-method consistency only '
+                    'and does NOT establish biological ground-truth accuracy.'
+                )
+            if include_instance_metrics:
+                out['instance_metrics'] = explore_mod.evaluate_segmentation(a, reference=b)
+                if not reference_is_ground_truth:
+                    out['instance_metrics']['metric_kind'] = 'inter_layer_agreement_not_ground_truth'
+            return out
 
         if isinstance(la, Image) and isinstance(lb, Image):
             fa = a.astype(np.float64)
@@ -2404,7 +3428,10 @@ def send_request(
         raise BridgeError('TIKI Agent Bridge closed the connection without a response')
     resp = json.loads(raw.decode('utf-8'))
     if not resp.get('ok'):
-        raise BridgeError(resp.get('error', 'unknown bridge error'))
+        raise BridgeError(
+            resp.get('error', 'unknown bridge error'),
+            structured=resp.get('error_detail'),
+        )
     return resp.get('result', {})
 
 

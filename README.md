@@ -364,16 +364,27 @@ pixel value.
   measure ROIs over time
 - `.py` files in the macros folder become Plugins ▸ Macros menu items
 
-### AI Agent Bridge (MCP & Live Session API)
+### AI Agent Bridge (MCP & Scientific Collaboration Infrastructure)
 
 - **Plugins ▸ Agent Bridge** (or click the **Agent** pill on the right of the
   toolbar, or launch `tiki --agent-bridge`) opens an opt-in, user-only local
-  JSON-RPC bridge so external AI agents can inspect and drive your live TIKI
-  session while you watch
+  JSON-RPC bridge so external AI agents can inspect and collaborate on your live
+  TIKI session while you watch (TIKI remains 100% usable offline with no AI)
 - Zero-dependency stdio MCP server (`tiki-mcp` / `python -m tiki.mcp_server`)
-  exposing `tiki_state`, `tiki_snapshot` (PNG canvas inspection), `tiki_exec`
-  (live `MacroAPI` + NumPy execution with automatic macro recording),
-  `tiki_results`, `tiki_macro`, and `tiki_undo`
+  exposing session inspection (`tiki_state`), lazy-safe visual sampling &
+  follow-up crops (`tiki_snapshot`), safe UI navigation (`tiki_view`),
+  structured human-in-the-loop feedback & interactive side-by-side candidate
+  comparison (`tiki_request_annotation`, `tiki_review_candidates`,
+  `tiki_get_feedback`), machine-checkable scientific contracts
+  (`tiki_validate_contract`), persistent working memory (`tiki_memory`),
+  budgeted parameter exploration (`tiki_explore_parameters`), reproducible
+  workflow, branching & Methods export (`tiki_macro`), and structured
+  machine-readable error recovery
+- 12 on-demand domain microscopy skills served via MCP resources
+  (`tiki://protocol`, `tiki://skills/<slug>`) plus optional `AGENTS.md` /
+  `CLAUDE.md` templates, separate Scientific Autonomy modes & resource budgets,
+  and a deterministic headless scientific benchmark harness
+  (`benchmarks/run_example_benchmark.py`)
 - Live toolbar indicator turns green and displays the connected agent's name
   (e.g. `Antigravity`, `Claude`, `tiki-mcp`, `CLI`) while active
 
@@ -488,7 +499,19 @@ src/tiki/
 ├── coloc.py     Colocalization metrics and cytofluorogram
 ├── batch.py     Batch Convert and Batch Macro over folders
 ├── bridge.py    opt-in local JSON-RPC Agent Bridge & CLI client
+├── bridge_scientific.py scientific collaboration, validation, memory & workflow RPCs
 ├── mcp_server.py zero-dependency stdio MCP server (tiki-mcp)
+├── errors.py    machine-readable structured error recovery codes
+├── skills.py    on-demand scientific microscopy skills loader (+ skills_data/*.md)
+├── interaction.py revision-aware human feedback, annotations & candidate sessions
+├── review_ui.py non-modal Scientific Feedback & Candidate Comparison Qt windows
+├── contracts.py machine-checkable JSON/YAML scientific contracts
+├── sampling.py  lazy-safe visual sampling & numbered contact sheets
+├── memory.py    persistent scientific working memory with epistemic guards
+├── reproducibility.py workflow manifests, branching, replay & draft Methods
+├── explore.py   budgeted parameter exploration & split/merge instance metrics
+├── autonomy.py  scientific autonomy modes & resource budget enforcement
+├── benchmark.py headless scientific benchmark harness & ablation runner
 ├── export.py    Send to Notebook
 ├── style.py     fixed light theme for TIKI windows
 └── icons.py     toolbar icon drawing

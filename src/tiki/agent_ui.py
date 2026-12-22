@@ -1,13 +1,15 @@
-"""Agent Activity Log window for supervising live AI agents connected to TIKI."""
+"""Agent Activity, Reproducibility, Working Memory, Contracts & Autonomy UI."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from qtpy.QtCore import Qt
 from qtpy.QtGui import QColor, QFont
 from qtpy.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -17,10 +19,14 @@ from qtpy.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from . import autonomy as autonomy_mod
+from . import contracts as contracts_mod
+from . import reproducibility as repro_mod
 from . import style
 
 _MODE_LABELS = [
@@ -67,14 +73,14 @@ def _format_entry_detail(entry: dict[str, Any]) -> str:
 
 
 class AgentActivityWindow(QMainWindow):
-    """Live audit trail & permission controls for the TIKI Agent Bridge."""
+    """Live audit trail, reproducibility manager, working memory, contracts & autonomy controls."""
 
     def __init__(self, app):
         super().__init__(app)
         self._app = app
         self._entries: list[dict[str, Any]] = []
-        self.setWindowTitle('TIKI — Agent Activity Log')
-        self.resize(820, 520)
+        self.setWindowTitle('TIKI — Agent Activity & Scientific Provenance')
+        self.resize(900, 580)
         style.apply(self)
 
         root = QWidget(self)
@@ -82,7 +88,7 @@ class AgentActivityWindow(QMainWindow):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
-        # Top control bar
+        # Top control bar (kept backwards-compatible with existing attribute names!)
         bar = QHBoxLayout()
         bar.setSpacing(6)
 
@@ -97,6 +103,13 @@ class AgentActivityWindow(QMainWindow):
             self.mode_combo.addItem(label, key)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         bar.addWidget(self.mode_combo)
+
+        bar.addWidget(QLabel('Autonomy:', self))
+        self.autonomy_combo = QComboBox(self)
+        for amode in autonomy_mod.AUTONOMY_MODES:
+            self.autonomy_combo.addItem(amode.title(), amode)
+        self.autonomy_combo.currentIndexChanged.connect(self._on_autonomy_changed)
+        bar.addWidget(self.autonomy_combo)
 
         self.pause_btn = QPushButton('Pause Agent', self)
         self.pause_btn.setCheckable(True)
@@ -121,10 +134,20 @@ class AgentActivityWindow(QMainWindow):
         self.repro_banner.setVisible(False)
         layout.addWidget(self.repro_banner)
 
-        # Vertical splitter: activity table on top, command/code audit pane on bottom
-        splitter = QSplitter(Qt.Vertical, self)
+        self.tabs = QTabWidget(self)
+        layout.addWidget(self.tabs, 1)
 
-        self.table = QTableWidget(0, 7, self)
+        mono = QFont('Monospace')
+        mono.setStyleHint(QFont.Monospace)
+        mono.setPointSize(9)
+
+        # Tab 1: Activity Log (preserves self.table & self.detail_view)
+        tab_act = QWidget(self)
+        act_lay = QVBoxLayout(tab_act)
+        act_lay.setContentsMargins(4, 4, 4, 4)
+        splitter = QSplitter(Qt.Vertical, tab_act)
+
+        self.table = QTableWidget(0, 7, tab_act)
         self.table.setHorizontalHeaderLabels(['Time', 'Client', 'Tool', 'Summary', 'Changes', 'ms', 'Status'])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -141,7 +164,7 @@ class AgentActivityWindow(QMainWindow):
         self.table.currentCellChanged.connect(self._on_row_selected)
         splitter.addWidget(self.table)
 
-        detail_box = QWidget(self)
+        detail_box = QWidget(tab_act)
         detail_layout = QVBoxLayout(detail_box)
         detail_layout.setContentsMargins(0, 4, 0, 0)
         detail_layout.setSpacing(3)
@@ -152,20 +175,89 @@ class AgentActivityWindow(QMainWindow):
         self.detail_view = QPlainTextEdit(detail_box)
         self.detail_view.setReadOnly(True)
         self.detail_view.setPlaceholderText('Select a row above to inspect the exact command, Python code, and output.')
-        mono = QFont('Monospace')
-        mono.setStyleHint(QFont.Monospace)
-        mono.setPointSize(9)
         self.detail_view.setFont(mono)
         detail_layout.addWidget(self.detail_view, 1)
         splitter.addWidget(detail_box)
-
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
-        layout.addWidget(splitter, 1)
+        act_lay.addWidget(splitter, 1)
+        self.tabs.addTab(tab_act, 'Activity Log')
+
+        # Tab 2: Workflow & Reproducibility
+        tab_wf = QWidget(self)
+        wf_lay = QVBoxLayout(tab_wf)
+        wf_bar = QHBoxLayout()
+        self.replay_btn = QPushButton('Verify Fresh Replay', tab_wf)
+        self.replay_btn.clicked.connect(self._on_verify_replay)
+        self.distill_btn = QPushButton('Distill Clean Macro', tab_wf)
+        self.distill_btn.clicked.connect(self._on_distill_macro)
+        self.methods_btn = QPushButton('Generate Draft Methods', tab_wf)
+        self.methods_btn.clicked.connect(self._on_draft_methods)
+        self.export_py_btn = QPushButton('Export Python…', tab_wf)
+        self.export_py_btn.clicked.connect(self._on_export_python)
+        self.export_bundle_btn = QPushButton('Export Bundle…', tab_wf)
+        self.export_bundle_btn.clicked.connect(self._on_export_bundle)
+        self.manual_check_btn = QPushButton('Check Manual Edits', tab_wf)
+        self.manual_check_btn.clicked.connect(self._on_check_manual)
+        for btn in (
+            self.replay_btn,
+            self.distill_btn,
+            self.methods_btn,
+            self.export_py_btn,
+            self.export_bundle_btn,
+            self.manual_check_btn,
+        ):
+            wf_bar.addWidget(btn)
+        wf_bar.addStretch(1)
+        wf_lay.addLayout(wf_bar)
+        self.workflow_view = QPlainTextEdit(tab_wf)
+        self.workflow_view.setReadOnly(True)
+        self.workflow_view.setFont(mono)
+        wf_lay.addWidget(self.workflow_view, 1)
+        self.tabs.addTab(tab_wf, 'Workflow & Provenance')
+
+        # Tab 3: Scientific Working Memory
+        tab_mem = QWidget(self)
+        mem_lay = QVBoxLayout(tab_mem)
+        mem_bar = QHBoxLayout()
+        mem_refresh = QPushButton('Refresh Memory', tab_mem)
+        mem_refresh.clicked.connect(self.refresh_memory)
+        mem_open_fb = QPushButton('Open Feedback Panel…', tab_mem)
+        mem_open_fb.clicked.connect(lambda: self._app.show_feedback_window())
+        mem_bar.addWidget(mem_refresh)
+        mem_bar.addWidget(mem_open_fb)
+        mem_bar.addStretch(1)
+        mem_lay.addLayout(mem_bar)
+        self.memory_view = QPlainTextEdit(tab_mem)
+        self.memory_view.setReadOnly(True)
+        self.memory_view.setFont(mono)
+        mem_lay.addWidget(self.memory_view, 1)
+        self.tabs.addTab(tab_mem, 'Working Memory')
+
+        # Tab 4: Scientific Contracts
+        tab_con = QWidget(self)
+        con_lay = QVBoxLayout(tab_con)
+        con_bar = QHBoxLayout()
+        con_bar.addWidget(QLabel('Template:', tab_con))
+        self.contract_combo = QComboBox(tab_con)
+        for name in sorted(contracts_mod.BUILTIN_CONTRACTS):
+            self.contract_combo.addItem(name, name)
+        con_bar.addWidget(self.contract_combo)
+        self.validate_contract_btn = QPushButton('Validate Active Window', tab_con)
+        self.validate_contract_btn.clicked.connect(self._on_validate_contract)
+        con_bar.addWidget(self.validate_contract_btn)
+        con_bar.addStretch(1)
+        con_lay.addLayout(con_bar)
+        self.contract_report_view = QPlainTextEdit(tab_con)
+        self.contract_report_view.setReadOnly(True)
+        self.contract_report_view.setFont(mono)
+        con_lay.addWidget(self.contract_report_view, 1)
+        self.tabs.addTab(tab_con, 'Scientific Contracts')
 
         self.setCentralWidget(root)
         self.sync_controls()
         self.reload()
+        self.refresh_memory()
 
     def sync_controls(self) -> None:
         b = self._app.agent_bridge
@@ -196,6 +288,14 @@ class AgentActivityWindow(QMainWindow):
             self.mode_combo.setCurrentIndex(idx)
             self.mode_combo.blockSignals(False)
 
+        acfg = getattr(self._app, 'autonomy_config', None)
+        amode = acfg.mode if acfg is not None else 'collaborative'
+        aidx = self.autonomy_combo.findData(amode)
+        if aidx >= 0:
+            self.autonomy_combo.blockSignals(True)
+            self.autonomy_combo.setCurrentIndex(aidx)
+            self.autonomy_combo.blockSignals(False)
+
         if b is not None and b.unrecorded_mutations:
             n_unrec = len(b.unrecorded_mutations)
             self.repro_banner.setText(
@@ -205,6 +305,11 @@ class AgentActivityWindow(QMainWindow):
             self.repro_banner.setVisible(True)
         else:
             self.repro_banner.setVisible(False)
+
+    def refresh_memory(self) -> None:
+        mem = getattr(self._app, 'analysis_memory', None)
+        if mem is not None:
+            self.memory_view.setPlainText(mem.to_markdown())
 
     def reload(self) -> None:
         self.table.setRowCount(0)
@@ -260,6 +365,11 @@ class AgentActivityWindow(QMainWindow):
         if mode:
             self._app.set_agent_permission_mode(str(mode))
 
+    def _on_autonomy_changed(self, idx: int) -> None:
+        amode = self.autonomy_combo.itemData(idx)
+        if amode and hasattr(self._app, 'set_agent_autonomy_mode'):
+            self._app.set_agent_autonomy_mode(str(amode))
+
     def _on_pause_toggled(self, checked: bool) -> None:
         self._app.set_agent_paused(bool(checked))
         self.sync_controls()
@@ -274,3 +384,43 @@ class AgentActivityWindow(QMainWindow):
         self._entries.clear()
         self.table.setRowCount(0)
         self.detail_view.clear()
+
+    def _on_verify_replay(self) -> None:
+        res = repro_mod.verify_workflow_replay(self._app)
+        self.workflow_view.setPlainText(json.dumps(res, indent=2))
+        self.sync_controls()
+
+    def _on_distill_macro(self) -> None:
+        res = repro_mod.distill_clean_macro(self._app)
+        self.workflow_view.setPlainText(
+            f"# Distilled {res['steps_kept']} step(s) (dropped: {res['dropped']})\n\n{res['code']}"
+        )
+
+    def _on_draft_methods(self) -> None:
+        self.workflow_view.setPlainText(repro_mod.generate_draft_methods(self._app))
+
+    def _on_check_manual(self) -> None:
+        res = repro_mod.detect_manual_interventions(self._app)
+        self.workflow_view.setPlainText(json.dumps(res, indent=2))
+
+    def _on_export_python(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, 'Export Executable Python', 'tiki_workflow.py', 'Python (*.py)')
+        if not path:
+            return
+        res = repro_mod.export_executable_python(self._app, path=path)
+        self.workflow_view.setPlainText(f"Exported to {res['path']}\n\n{res['code']}")
+
+    def _on_export_bundle(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, 'Select Reproducibility Bundle Folder')
+        if not folder:
+            return
+        res = repro_mod.export_reproducibility_bundle(self._app, folder, run_replay=False)
+        self.workflow_view.setPlainText(json.dumps(res, indent=2))
+
+    def _on_validate_contract(self) -> None:
+        name = str(self.contract_combo.currentData() or 'nuclear_segmentation')
+        try:
+            report = contracts_mod.validate_session_contract(self._app, name)
+            self.contract_report_view.setPlainText(report.to_markdown())
+        except Exception as exc:
+            self.contract_report_view.setPlainText(f'Validation error: {exc}')
