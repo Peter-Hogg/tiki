@@ -327,7 +327,7 @@ def collect_software_versions() -> dict[str, str]:
 
         versions['tiki'] = updates.current_version()
     except Exception:
-        versions['tiki'] = '0.1.0'
+        versions['tiki'] = '0.2.0'
 
     for mod_name in ('numpy', 'scipy', 'skimage', 'napari', 'tifffile', 'dask', 'zarr'):
         try:
@@ -641,7 +641,7 @@ def generate_draft_methods(
 
     parts: list[str] = []
     parts.append(
-        f"Image analysis was performed in TIKI (v{vers.get('tiki', '0.1.0')}; Python {vers.get('python', '')}, "
+        f"Image analysis was performed in TIKI (v{vers.get('tiki', '0.2.0')}; Python {vers.get('python', '')}, "
         f"napari {vers.get('napari', 'N/A')}, NumPy {vers.get('numpy', 'N/A')}, "
         f"SciPy {vers.get('scipy', 'N/A')}, scikit-image {vers.get('skimage', 'N/A')})."
     )

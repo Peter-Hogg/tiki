@@ -27,6 +27,7 @@ specs:
   - imageio-ffmpeg
   - h5py
   - zarr
+  - pyyaml
 
 extra_files:
   - wheels.zip: wheels.zip

@@ -70,9 +70,16 @@ def resolve_tiki_mcp_command() -> tuple[str, list[str]]:
     """Return ``(command, args)`` launching ``tiki.mcp_server`` from this exact environment."""
     exe = Path(sys.executable)
     exe_name = 'tiki-mcp.exe' if os.name == 'nt' else 'tiki-mcp'
-    candidate = exe.parent / exe_name
-    if candidate.is_file():
-        return str(candidate), []
+    candidates = [exe.parent / exe_name]
+    if os.name == 'nt':
+        candidates.append(exe.parent / 'Scripts' / exe_name)
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate), []
+    if os.name == 'nt' and exe.name.lower() == 'pythonw.exe':
+        console_py = exe.parent / 'python.exe'
+        if console_py.is_file():
+            return str(console_py), ['-m', 'tiki.mcp_server']
     return str(exe), ['-m', 'tiki.mcp_server']
 
 

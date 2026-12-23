@@ -624,7 +624,7 @@ def _server_version() -> str:
 
         return updates.current_version()
     except Exception:
-        return '0.1.0'
+        return '0.2.0'
 
 
 def _read_resource(

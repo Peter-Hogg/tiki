@@ -1,3 +1,3 @@
 """TIKI Is Kinda ImageJ: an ImageJ-style toolbar that drives napari windows."""
 
-__version__ = '0.1.0'
+__version__ = '0.2.0'
